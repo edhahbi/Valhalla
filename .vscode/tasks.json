@@ -1,0 +1,53 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "odin: create build directory",
+            "type": "process",
+            "command": "mkdir",
+            "args": [
+                "-p",
+                "${workspaceFolder}/build"
+            ],
+            "problemMatcher": []
+        },
+        {
+            "label": "odin: build debug",
+            "type": "process",
+            "command": "odin",
+            "args": [
+                "build",
+                ".",
+                "-debug",
+                "-out:${workspaceFolder}/build/app"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "dependsOn": "odin: create build directory",
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "odin: build tests",
+            "type": "process",
+            "command": "odin",
+            "args": [
+                "build",
+                "${workspaceFolder}/Tests",
+                "-build-mode:test",
+                "-debug",
+                "-out:${workspaceFolder}/build/tests",
+                "-define:ODIN_TEST_THREADS=1"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "dependsOn": "odin: create build directory",
+            "problemMatcher": []
+        }
+    ]
+}

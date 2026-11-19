@@ -1,0 +1,25 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug Odin",
+            "type": "lldb",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/app",
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "odin: build debug",
+            "terminal": "integrated",
+            "stopOnEntry": false
+        },
+        {
+            "name": "Debug Odin Tests",
+            "type": "lldb",
+            "request": "launch",
+            "program": "${workspaceFolder}/build/tests",
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "odin: build tests",
+            "terminal": "integrated",
+            "stopOnEntry": false
+        }
+    ]
+}

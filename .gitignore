@@ -1,0 +1,38 @@
+# Build directories
+build/
+bin/
+out/
+
+# Compiled binaries & libraries
+*.exe
+*.bin
+*.out
+*.app
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+
+# Object & intermediate files
+*.o
+*.obj
+*.exp
+*.ilk
+
+# Debug symbols
+*.pdb
+*.dSYM/
+
+# WebAssembly outputs (if targeting WASM)
+*.wasm
+
+# OS & Editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Keep debugger configuration tracked
+!.vscode/
+!.vscode/*.json
