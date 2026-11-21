@@ -1,58 +1,51 @@
 package Network
 
-import "core:net"
+import "core:mem"
 import "core:log"
+import "core:nbio"
+import "core:container/xar"
+
+import "../Memory"
 
 HttpServer :: struct {
-    endpoint : net.Endpoint,
-    listen_socket : net.TCP_Socket,
+    listner : nbio.TCP_Socket,
+    connections : xar.Array(Connection, 64),
+    buffer_pool : Memory.BufferPool
 }
 
-create_server :: proc () -> HttpServer {
-    endpoint := net.Endpoint{address = net.IP4_Loopback, port= 8080}
-    listner, err := net.listen_tcp(endpoint)
+create_server :: proc (ip_addr: nbio.IP4_Address = nbio.IP4_Loopback, port: int, allocator : mem.Allocator) -> (HttpServer,nbio.Network_Error) {
+    server : HttpServer
+    
+    // creating the listeing endpoint
+    
+    endpoint := nbio.Endpoint{address = ip_addr, port= 8080}
+    listner, err := nbio.listen_tcp(endpoint)
+
     if err != nil{
         log.log(log.Level.Error, err)
+        return {},err
     }
 
     log.log(log.Level.Info, "listening on ", endpoint.address, ":",endpoint.port)
-    return HttpServer{endpoint,listner}
+    
+    server.listner = listner
+
+    // creating the buffer pool 
+    server.buffer_pool = Memory.buffer_pool_create()
+    return server, nil
 }
 
-destroy_server :: proc(server : ^HttpServer){
-    net.close(server.listen_socket)
-}
 
-listen_server :: proc(server : ^HttpServer){
-    for {
-        client, source, accept_err := net.accept_tcp(server.listen_socket)
-        if accept_err != nil {
-            log.log(log.Level.Warning , "accept failed: ", accept_err)
-        }
-        log.log(log.Level.Info, "client connected", source)
+listen_server :: proc(server : ^HttpServer) -> nbio.General_Error{
+    err := nbio.acquire_thread_event_loop()
+    defer nbio.release_thread_event_loop()
 
-        handle_client_server(server,client)
+    if err != nil{
+        return err
     }
+
+    nbio.accept_poly(server.listner, server, on_accept)
+    return nil
 }
 
-handle_client_server :: proc(server : ^HttpServer, client : net.TCP_Socket) {
-    defer net.close(client)
 
-    buffer : [1024]byte
-    for {
-        n, err := net.recv_tcp(client,buffer[:])
-        // client closed connection
-        if err != nil || n == 0{
-            return 
-        }
-
-        sent := 0
-        for sent < n{
-            written, send_err := net.send_tcp(client,buffer[sent:n])
-            if send_err != nil{
-                return
-            }
-            sent += written
-        }
-    }
-}

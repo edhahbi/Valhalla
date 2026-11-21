@@ -30,3 +30,8 @@ create_http_request :: proc (req: ^HttpRequest, req_line : HttpRequestLine, head
     req.headers = headers
     req.body = body
 }
+
+destroy_http_request :: proc(req: ^HttpRequest) {
+    delete(req.headers)
+    delete(req.body)
+}

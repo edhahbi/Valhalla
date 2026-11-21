@@ -1,29 +1,149 @@
 package Parser
 import "../Memory"
 import "../Protocol"
-import "core:mem"
 import "core:strconv"
 import "core:strings"
 
-parse_until :: proc(request: string, separator: string) -> (result: string, rest: string, ok: bool) {
+ParserPhase :: enum {
+	RequestLine,
+	Headers,
+	Body,
+	Complete,
+}
+
+IncrementalParser :: struct {
+	buffer:       Memory.Buffer,
+	phase:        ParserPhase,
+	request_line: Protocol.HttpRequestLine,
+	headers:      map[string]string,
+	body:         []u8,
+}
+
+parser_create :: proc(buffer: Memory.Buffer) -> IncrementalParser {
+	return IncrementalParser{
+		buffer = buffer,
+		phase = .RequestLine,
+		headers = make(map[string]string),
+		body = nil,
+	}
+}
+
+parser_feed_bytes :: proc(parser: ^IncrementalParser, data: []u8) -> ParserError {
+	if parser.buffer.write_position >= u32(len(parser.buffer.data)) &&
+	   parser.buffer.read_position > 0 {
+		Memory.buffer_compact(&parser.buffer)
+	}
+
+	if !Memory.buffer_write(&parser.buffer, data) {
+		return .IncompleteRequest
+	}
+
+	return parser_parse(parser)
+}
+
+parser_feed :: proc(parser: ^IncrementalParser, data: string) -> ParserError {
+	bytes := make([]u8, len(data))
+	defer delete(bytes)
+	for index in 0..<len(data) {
+		bytes[index] = data[index]
+	}
+	return parser_feed_bytes(parser, bytes)
+}
+
+parser_parse :: proc(parser: ^IncrementalParser) -> ParserError {
+	for parser.phase != .Complete {
+		available := Memory.buffer_available(&parser.buffer)
+		text := string(available)
+
+		switch parser.phase {
+		case .RequestLine:
+			request_line, rest, err := parse_http_request_line(text)
+			if err != nil {
+				return err
+			}
+
+			parser.request_line = request_line
+			consumed := u32(len(text) - len(rest))
+			Memory.buffer_advance_read(&parser.buffer, consumed)
+			parser.phase = .Headers
+
+		case .Headers:
+			header_end := strings.index(text, "\r\n\r\n")
+			if header_end < 0 {
+				return .IncompleteRequest
+			}
+
+			if header_end > 0 {
+				headers, _, err := parse_http_headers(string(available[:header_end + 4]))
+				if err != nil {
+					delete(headers)
+					return err
+				}
+				delete(parser.headers)
+				parser.headers = headers
+			}
+
+			Memory.buffer_advance_read(&parser.buffer, u32(header_end + 4))
+			parser.phase = .Body
+
+		case .Body:
+			body, rest, err := parse_http_body(parser.headers, text)
+			if err != nil {
+				return err
+			}
+
+			delete(parser.body)
+			parser.body = body
+			consumed := u32(len(text) - len(rest))
+			Memory.buffer_advance_read(&parser.buffer, consumed)
+			parser.phase = .Complete
+
+		case .Complete:
+		}
+	}
+
+	return .None
+}
+
+parser_request :: proc(parser: ^IncrementalParser) -> Protocol.HttpRequest {
+	return Protocol.HttpRequest{
+		request_line = parser.request_line,
+		headers = parser.headers,
+		body = parser.body,
+	}
+}
+
+parser_reset :: proc(parser: ^IncrementalParser) {
+	delete(parser.headers)
+	parser.headers = make(map[string]string)
+	delete(parser.body)
+	parser.body = nil
+	parser.phase = .RequestLine
+	parser.buffer.read_position = 0
+	parser.buffer.write_position = 0
+}
+
+parser_destroy :: proc(parser: ^IncrementalParser) {
+	delete(parser.headers)
+	delete(parser.body)
+}
+
+
+parse_until :: proc(request: string, separator: string) -> (result: string, rest: string, err: ParserError) {
 	sep := strings.index(request, separator)
 
 	if sep < 0 {
-		return
+		return "", request, .IncompleteRequest
 	}
 
-	result = request[:sep]
-	rest = request[sep + len(separator):]
-	ok = true
-
-	return
+	return request[:sep], request[sep+len(separator):],nil
 }
 
-parse_method :: proc(request: string) -> (result: Protocol.HttpMethod, rest: string, ok: bool) {
+parse_method :: proc(request: string) -> (result: Protocol.HttpMethod, rest: string, err: ParserError) {
 
 	method: string
-	method, rest, ok = parse_until(request, " ")
-	if !ok {
+	method, rest, err = parse_until(request, " ")
+	if err != nil {
 		return
 	}
 
@@ -41,18 +161,14 @@ parse_method :: proc(request: string) -> (result: Protocol.HttpMethod, rest: str
 		result = Protocol.HttpMethod.DELETE
 
 	case:
-		ok = false
+		err = .ParsingError
 	}
 
 	return
 }
 
-parse_path :: proc(request: string) -> (result: string, rest: string, ok: bool) {
-	result, rest, ok = parse_until(request, " ")
-	if !ok {
-		return
-	}
-
+parse_path :: proc(request: string) -> (result: string, rest: string, err: ParserError) {
+	result, rest, err = parse_until(request, " ")
 	return
 }
 
@@ -61,11 +177,12 @@ parse_http_version :: proc(
 ) -> (
 	result: Protocol.HttpVersion,
 	rest: string,
-	ok: bool,
+	err: ParserError,
 ) {
 	http_version: string
-	http_version, rest, ok = parse_until(request, "\r\n")
-	if !ok {
+	http_version, rest, err = parse_until(request, "\r\n")
+	
+	if err != nil {
 		return
 	}
 
@@ -75,82 +192,83 @@ parse_http_version :: proc(
 		result = Protocol.HttpVersion.HTTP11
 
 	case:
-		ok = false
+		err = .ParsingError
 	}
 
 	return
 }
 
-parse_http_request_line :: proc(request: string) -> (request_line: Protocol.HttpRequestLine, rest : string, ok : bool) {
+parse_http_request_line :: proc(
+	request: string,
+) ->  (request_line: Protocol.HttpRequestLine, rest : string, err : ParserError) {
 
 	rest = request[:]
 	method: Protocol.HttpMethod
 
-	method, rest, ok = parse_method(rest)
+	method, rest, err = parse_method(rest)
 
-	if !ok {
-		return {}, {}, false
+	if err != nil {
+		return {}, rest, err
 	}
 
 	path: string
-	path, rest, ok = parse_path(rest)
+	path, rest, err = parse_path(rest)
 
-	if !ok {
-		return {}, {}, false
+	if err != nil {
+		return {}, rest, err
 	}
 
 	version: Protocol.HttpVersion
 
-	version, rest, ok = parse_http_version(rest)
+	version, rest, err = parse_http_version(rest)
 
-	if !ok {
-		return {}, {}, false
+	if err != nil {
+		return {}, rest, err
 	}
 
-	req_line := Protocol.HttpRequestLine{method, path, version}
+	request_line = Protocol.HttpRequestLine{method, path, version}
 
-	return req_line, rest, true
+	return request_line, rest, nil
 }
 
 
 parse_http_headers :: proc(
 	request: string,
-	allocator: mem.Allocator = context.allocator,
 ) -> (
 	map[string]string,
 	string,
-	bool,
+	ParserError,
 ) {
 	rest := request[:]
-	headers := make(map[string]string, allocator)
+	headers := make(map[string]string)
 
 	line: string 
-	ok: bool
+	err: ParserError
 	
 	for {
 		if strings.has_prefix(rest, "\r\n") {
-			return headers, rest, true
+			return headers, rest, nil
 		}
 
-		line,rest,ok = parse_until(rest,"\r\n")
+		line, rest, err = parse_until(rest,"\r\n")
 		
-		if !ok{
+		if err != nil {
 			delete(headers)
-			return {},{},false
+			return {}, rest, err
 		}
 
-		header,header_content,header_ok := parse_until(line,": ")
+		header, header_content, header_err := parse_until(line, ": ")
 
-		if !header_ok{
+		if header_err != nil {
 			delete(headers)
-			return {},{},false
+			return {}, rest, .ParsingError
 		}
 
 		_,header_exists := headers[header]
 
 		if header_exists{
 			delete(headers)
-			return {},{},false
+			return {}, rest, .ParsingError
 		}
 
 		headers[header] = header_content
@@ -159,71 +277,83 @@ parse_http_headers :: proc(
 }
 
 parse_http_body :: proc(
-	req: ^Protocol.HttpRequest,
-	request: string,
-	allocator: mem.Allocator = context.allocator,
-) -> (ok: bool) {
-	body := request
-
-	content_length_str, found_content_length := req.headers["Content-Length"]
+	headers: map[string]string,
+	request: string
+) -> (body: []u8, rest: string, err: ParserError) {
+	content_length_str, found_content_length := headers["Content-Length"]
 
 	if found_content_length{
 		content_length, content_length_convertable := strconv.parse_int(content_length_str)
 
 		if !content_length_convertable {
-			return false
+			return {}, request, .ParsingError
 		}
 
-		if content_length < 0 || content_length > len(body) {
-			return false
+		if content_length < 0 {
+			return {}, request, .ParsingError
 		}
 
-		req.body = make([]u8, content_length, allocator)
+		if content_length > len(request) {
+			return {}, request, .IncompleteRequest
+		}
+
+		body = make([]u8, content_length)
 
 		for i := 0; i < content_length; i += 1 {
-			req.body[i] = body[i]
+			body[i] = request[i]
 		}
 
-		return true
+		return body, request[content_length:], nil
 	}
 
-	return false
+	return {}, request, nil
 }
 
 
-parse_http_request :: proc(ctx: ^Memory.HttpRequestContext,request: string) -> bool {
-	ok: bool
-	rest: string
-	request_line: Protocol.HttpRequestLine
+parse_http_request :: proc(
+	request: string,
+) -> (
+	req: Protocol.HttpRequest,
+	rest: string,
+	err: ParserError,
+) {
+	rest = request
 
-	request_line, rest, ok = parse_http_request_line(request)
-	if !ok {
-		return false
+	request_line: Protocol.HttpRequestLine
+	request_line, rest, err = parse_http_request_line(rest)
+	if err != nil {
+		return {}, rest, err
 	}
 
 	headers: map[string]string
-
-	headers, rest, ok = parse_http_headers(rest, ctx.allocator)
-
-	if !ok {
-		return false
+	headers, rest, err = parse_http_headers(rest)
+	if err != nil {
+		return {}, rest, err
 	}
 
 	separator: string
-	separator, rest, ok = parse_until(rest, "\r\n")
-	if !ok || separator != "" {
+	separator, rest, err = parse_until(rest, "\r\n")
+	if err != nil {
 		delete(headers)
-		return false
+		return {}, rest, err
+	}
+	if separator != "" {
+		delete(headers)
+		return {}, rest, .ParsingError
 	}
 
-	request_state := Protocol.HttpRequest {
+	body: []u8
+	body, rest, err = parse_http_body(headers, rest)
+	if err != nil {
+		delete(headers)
+		return {}, rest, err
+	}
+
+	req = Protocol.HttpRequest {
+		request_line = request_line,
 		headers = headers,
-	}
-	if !parse_http_body(&request_state, rest, ctx.allocator) {
-		delete(headers)
-		return false
+		body = body,
 	}
 
-	Protocol.create_http_request(&ctx.request, request_line, headers, request_state.body)
-	return true
+	return req, rest, nil
 }
