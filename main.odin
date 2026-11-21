@@ -2,8 +2,8 @@ package odin_http
 import "Core/Network"
 
 main :: proc() {
-    server := Network.sever_create()
-    defer Network.sever_destroy(&server)
+    server := Network.create_server()
+    defer Network.destroy_server(&server)
 
-    Network.server_listen(&server)
+    Network.listen_server(&server)
 }

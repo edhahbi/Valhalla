@@ -5,9 +5,8 @@ HttpResponseLine :: struct {
     statusCode : HttpStatusCode
 }
 
-HttpResponse :: struct($T : typeid) {
-    status : HttpResultLine,
-    headers : map[HttpResponseHeader] string,
-    body : T
+HttpResponse :: struct {
+    status : HttpResponseLine,
+    headers : map[string] string,
+    body : []u8
 }
-

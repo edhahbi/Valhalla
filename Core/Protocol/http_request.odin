@@ -5,7 +5,7 @@ import "core:mem"
 HttpMethod :: enum {
     GET,
     POST,
-    PATCH,
+    PUT,
     DELETE
 }
 
@@ -25,3 +25,8 @@ HttpRequest :: struct{
     body : []u8
 }
 
+create_http_request :: proc (req: ^HttpRequest, req_line : HttpRequestLine, headers: map[string]string, body: []u8){
+    req.request_line = req_line
+    req.headers = headers
+    req.body = body
+}
