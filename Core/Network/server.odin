@@ -7,17 +7,16 @@ import "core:container/xar"
 
 import "../Memory"
 
-HttpServer :: struct {
+ValhallaServer :: struct {
     listner : nbio.TCP_Socket,
-    connections : xar.Array(Connection, 64),
+    connections : xar.Freelist_Array(Connection, 64),
     buffer_pool : Memory.BufferPool
 }
 
-create_server :: proc (ip_addr: nbio.IP4_Address = nbio.IP4_Loopback, port: int, allocator : mem.Allocator) -> (HttpServer,nbio.Network_Error) {
-    server : HttpServer
+create_server :: proc (ip_addr: nbio.IP4_Address = nbio.IP4_Loopback, port: int, allocator : mem.Allocator) -> (ValhallaServer,nbio.Network_Error) {
+    server : ValhallaServer
     
     // creating the listeing endpoint
-    
     endpoint := nbio.Endpoint{address = ip_addr, port= 8080}
     listner, err := nbio.listen_tcp(endpoint)
 
@@ -26,7 +25,7 @@ create_server :: proc (ip_addr: nbio.IP4_Address = nbio.IP4_Loopback, port: int,
         return {},err
     }
 
-    log.log(log.Level.Info, "listening on ", endpoint.address, ":",endpoint.port)
+    log.log(log.Level.Info, "vault server listening on ", endpoint.address, ":",endpoint.port)
     
     server.listner = listner
 
@@ -36,7 +35,7 @@ create_server :: proc (ip_addr: nbio.IP4_Address = nbio.IP4_Loopback, port: int,
 }
 
 
-listen_server :: proc(server : ^HttpServer) -> nbio.General_Error{
+listen_server :: proc(server : ^ValhallaServer) -> nbio.General_Error{
     err := nbio.acquire_thread_event_loop()
     defer nbio.release_thread_event_loop()
 

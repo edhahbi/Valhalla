@@ -1,13 +1,16 @@
 package Network
 
 import "core:nbio"
+import "../Network"
 
-submit_recv :: proc(connection : ^Connection ,server : ^HttpServer){
+// TODO : handle connection closing 
+
+submit_recv :: proc(connection : ^Connection ,server : ^ValhallaServer){
 
     if connection.state != .Active{
         return 
     }
-
+    
     connection.op_counter += 1
 
     buffer := &connection.buffer
@@ -19,7 +22,8 @@ submit_recv :: proc(connection : ^Connection ,server : ^HttpServer){
         on_recv)
 }
 
-submit_send :: proc(connection : ^Connection ,server : ^HttpServer){
+submit_send :: proc(connection : ^Connection ,server : ^ValhallaServer){
+
     if connection.state != .Active{
         return 
     }

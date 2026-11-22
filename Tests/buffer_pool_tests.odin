@@ -29,19 +29,34 @@ test_buffer_pool_acquire_releases_and_reuses_id :: proc(t: ^testing.T) {
 
 	buffer, err := Memory.buffer_pool_acquire(&pool)
 	testing.expect_value(t, err, Memory.BufferPoolError.None)
-	testing.expect_value(t, buffer.id, u32(0))
+	buffer_id : u32
+	switch id in buffer.id {
+	case nil:
+		testing.expect(t, false)
+	case u32:
+		buffer_id = id
+	}
+	testing.expect_value(t, buffer_id, u32(0))
 	testing.expect_value(t, pool.free_count, Memory.BUFFER_COUNT - 1)
-	testing.expect_value(t, pool.free_ids[buffer.id], false)
+	testing.expect_value(t, pool.free_ids[buffer_id], false)
 
-	pool.bfs[buffer.id][0] = 42
-	Memory.buffer_pool_release(&pool, buffer.id)
+	pool.bfs[buffer_id][0] = 42
+	Memory.buffer_pool_release(&pool, buffer_id)
 	testing.expect_value(t, pool.free_count, Memory.BUFFER_COUNT)
-	testing.expect_value(t, pool.free_ids[buffer.id], true)
-	testing.expect_value(t, pool.bfs[buffer.id][0], u8(0))
+	testing.expect_value(t, buffer_id, u32(0))
+	testing.expect_value(t, pool.free_ids[buffer_id], true)
+	testing.expect_value(t, pool.bfs[buffer_id][0], u8(0))
 
 	reacquired, acquire_err := Memory.buffer_pool_acquire(&pool)
 	testing.expect_value(t, acquire_err, Memory.BufferPoolError.None)
-	testing.expect_value(t, reacquired.id, buffer.id)
+	reacquired_id : u32
+	switch id in reacquired.id {
+	case nil:
+		testing.expect(t, false)
+	case u32:
+		reacquired_id = id
+	}
+	testing.expect_value(t, reacquired_id, buffer_id)
 }
 
 @(test)

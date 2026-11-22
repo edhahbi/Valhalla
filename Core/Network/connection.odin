@@ -14,14 +14,32 @@ Connection :: struct {
     socket : nbio.TCP_Socket,
     op_counter : u16,
     buffer : Memory.Buffer,
-    parser : Parser.IncrementalParser,
+    parser : Parser.ValhallaParser,
     state : ConnectionState,
 
 }
 
+create_connection :: proc(socket : nbio.TCP_Socket, buffer_pool : ^Memory.BufferPool) -> (Connection, Memory.BufferPoolError) {
+    buffer, err := Memory.buffer_pool_acquire(buffer_pool)
+
+    if err != nil{ 
+        return {},err
+    }
+
+    parser := Parser.create_vault_parser(&buffer)
+
+    return Connection{
+        socket,
+        0,
+        buffer,
+        parser,
+        .Active
+    }, nil
+}
+
 destroy_connection :: proc(
     conn : ^Connection,
-    server : ^HttpServer){
+    server : ^ValhallaServer){
     
     nbio.close(conn.socket)
     Memory.buffer_pool_release(&server.buffer_pool,conn.buffer.id)

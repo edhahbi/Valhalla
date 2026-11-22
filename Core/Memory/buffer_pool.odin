@@ -73,15 +73,23 @@ buffer_pool_acquire :: proc(bp : ^BufferPool) -> (
 }
 
 // caviate a connection can release a buffer it doesn't own 
-buffer_pool_release :: proc(bp: ^BufferPool, bf_id : u32){
+buffer_pool_release :: proc(bp: ^BufferPool, bf_id : Maybe(u32)){
+    
+    id : u32
+    switch v in bf_id {
+        case nil :
+            return 
+        case u32 :
+            id = v
+    }
 
-    assert(bf_id < bp.buffer_count)
+    assert(id < bp.buffer_count)
 
-    if !bp.free_ids[bf_id]{
-        for &b in bp.bfs[bf_id]{
+    if !bp.free_ids[id]{
+        for &b in bp.bfs[id]{
             b = 0
         }
-        bp.free_ids[bf_id] = true
+        bp.free_ids[id] = true
         bp.free_count += 1
     }
 

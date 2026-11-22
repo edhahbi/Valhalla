@@ -1,10 +1,26 @@
 package Memory
-
 Buffer :: struct {
-    id : u32,
+    id : Maybe(u32),
     data : []u8,
     read_position : u32,
     write_position : u32,
+}
+
+buffer_create :: proc(size: u32) -> Buffer{
+    data,err := make([]u8,size)
+    return Buffer{
+        nil,
+        data,
+        0,
+        0
+    }
+}  
+
+buffer_destroy :: proc(buffer: ^Buffer){
+    if buffer.id == nil{
+        panic("cannot destory a buffer pool buffer")
+    }
+    delete(buffer.data)
 }
 
 buffer_available :: proc(buffer: ^Buffer) -> []u8 {
@@ -39,4 +55,9 @@ buffer_compact :: proc(buffer: ^Buffer) {
     }
     buffer.read_position = 0
     buffer.write_position = unread_length
+}
+
+buffer_reset :: proc(buffer : ^Buffer) {
+    buffer.read_position = 0
+    buffer.write_position = 0
 }
