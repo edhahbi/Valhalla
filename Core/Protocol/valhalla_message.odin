@@ -4,10 +4,10 @@ import "core:encoding/uuid"
 
 ValhallaMessageType :: enum u16 {
     // Session messages 
-    AUTH_REQUEST = 0x01,
-    AUTH_RESPONSE ,
-    LOGOUT_REQUEST ,
-    LOGOUT_RESPONSE ,
+    //AUTH_REQUEST = 0x01,
+    //AUTH_RESPONSE ,
+    //LOGOUT_REQUEST ,
+    //LOGOUT_RESPONSE ,
 
     // MetaData messages 
     //LIST_REQUEST = 0x10,
@@ -36,8 +36,8 @@ ValhallaMessageType :: enum u16 {
 
     // Control messages 
     ERROR = 0xF0,
-    //PING,
-    //PONG
+    PING,
+    PONG
 }
 
 AuthRequest :: struct {
@@ -65,6 +65,11 @@ LogOutResponse :: struct {
 ValhallaMessage :: struct {
     header : ValhallaHeader,
     payload : Maybe(ValhallaMessagePayload)
+}
+
+ValhallaMessageContext :: struct {
+    req : ValhallaMessage,
+    resp : ValhallaMessage,
 }
 
 ValhallaMessagePayload :: union{

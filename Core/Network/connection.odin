@@ -10,43 +10,52 @@ ConnectionState :: enum {
     Closed,
 }
 
-Connection :: struct {
+ValhallaConnection :: struct {
     socket : nbio.TCP_Socket,
     op_counter : u16,
-    buffer : Memory.Buffer,
+    request_buffer : Memory.Buffer,
+    response_buffer : Memory.Buffer,
     parser : Parser.ValhallaParser,
     state : ConnectionState,
 
 }
 
-create_connection :: proc(socket : nbio.TCP_Socket, buffer_pool : ^Memory.BufferPool) -> (Connection, Memory.BufferPoolError) {
-    buffer, err := Memory.buffer_pool_acquire(buffer_pool)
+create_connection :: proc(socket : nbio.TCP_Socket, buffer_pool : ^Memory.BufferPool) -> (ValhallaConnection, Memory.BufferPoolError) {
+    request_buffer, err := Memory.buffer_pool_acquire(buffer_pool)
 
     if err != nil{ 
         return {},err
     }
 
-    parser := Parser.create_vault_parser(&buffer)
+    response_buffer, response_err := Memory.buffer_pool_acquire(buffer_pool)
+    if response_err != nil {
+        Memory.buffer_pool_release(buffer_pool, request_buffer.id)
+        return {}, response_err
+    }
 
-    return Connection{
+    parser := Parser.create_vault_parser(&request_buffer)
+
+    return ValhallaConnection{
         socket,
         0,
-        buffer,
+        request_buffer,
+        response_buffer,
         parser,
-        .Active
+        .Active,
     }, nil
 }
 
 destroy_connection :: proc(
-    conn : ^Connection,
+    conn : ^ValhallaConnection,
     server : ^ValhallaServer){
     
     nbio.close(conn.socket)
-    Memory.buffer_pool_release(&server.buffer_pool,conn.buffer.id)
+    Memory.buffer_pool_release(&server.buffer_pool, conn.request_buffer.id)
+    Memory.buffer_pool_release(&server.buffer_pool, conn.response_buffer.id)
     Parser.parser_destroy(&conn.parser)
     conn.state = .Closed
 }
 
-close_connection :: proc(conn : ^Connection){
+close_connection :: proc(conn : ^ValhallaConnection){
     conn.state = .Closing
 }

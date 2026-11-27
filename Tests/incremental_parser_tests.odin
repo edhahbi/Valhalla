@@ -4,38 +4,23 @@ import "../Core/Memory"
 import "../Core/Parser"
 import "../Core/Protocol"
 
+import "core:encoding/endian"
 import "core:testing"
 
-build_packet :: proc(payload: []u8) -> []u8 {
-	packet := make([]u8, 27 + len(payload))
-
-	packet[0] = 0x56
-	packet[1] = 0x4F
-	packet[2] = 0x4C
-	packet[3] = 0x54
-	packet[4] = 1
-	packet[5] = 0
-	packet[6] = 1
-
-	for index in 7..<23 {
-		packet[index] = u8(index - 7)
-	}
-
-	payload_length := u32(len(payload))
-	packet[23] = u8(payload_length >> 24)
-	packet[24] = u8(payload_length >> 16)
-	packet[25] = u8(payload_length >> 8)
-	packet[26] = u8(payload_length)
-
+build_packet :: proc(
+	payload: []u8,
+	message_type: Protocol.ValhallaMessageType = .PING,
+) -> []u8 {
+	packet := make([]u8, Protocol.VALHALLA_HEADER_SIZE + len(payload))
+	endian.put_u32(packet[0:4], .Big, Protocol.MAGIC)
+	packet[4] = Protocol.VERSION
+	endian.put_u16(packet[5:7], .Big, u16(message_type))
+	endian.put_u32(packet[7:Protocol.VALHALLA_HEADER_SIZE], .Big, u32(len(payload)))
 	for byte, index in payload {
-		packet[27 + index] = byte
+		packet[Protocol.VALHALLA_HEADER_SIZE + index] = byte
 	}
 
 	return packet
-}
-
-feed :: proc(buffer: ^Memory.Buffer, data: []u8) {
-	testing.expect(nil, Memory.buffer_write(buffer, data))
 }
 
 @(test)
@@ -65,7 +50,7 @@ test_incremental_parser_accepts_one_byte_at_a_time :: proc(t: ^testing.T) {
 		testing.expect(t, false)
 	}
 
-	testing.expect_value(t, parser.type, Protocol.ValhallaMessageType.AUTH_REQUEST)
+	testing.expect_value(t, parser.type, Protocol.ValhallaMessageType.PING)
 	testing.expect_value(t, parser.payload_length, u32(len(payload)))
 
 	available := Memory.buffer_available(&parser.payload)

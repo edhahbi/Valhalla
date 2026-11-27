@@ -9,7 +9,6 @@ ValhallaParserPhase:: enum {
     Magic,
     Version,
     Type,
-    RequestId,
     PayloadLength,
     Payload,
 }
@@ -57,7 +56,11 @@ create_vault_parser :: proc(buffer : ^Memory.Buffer) -> ValhallaParser{
 }
 
 reset_vault_parser :: proc(parser : ^ValhallaParser){
-    Memory.buffer_reset(parser.buffer) 
+    Memory.buffer_reset(parser.buffer)
+    parser_reset_message(parser)
+}
+
+parser_reset_message :: proc(parser: ^ValhallaParser) {
     if parser.payload.data != nil {
         delete(parser.payload.data)
     }
@@ -110,8 +113,6 @@ parse_version :: proc(parser:^ValhallaParser){
 
     parser.state = ValhallaCompleteState{.Version}
 }
-
-
 parse_type :: proc(parser:^ValhallaParser) {
     available := Memory.buffer_available(parser.buffer)
     
@@ -119,7 +120,6 @@ parse_type :: proc(parser:^ValhallaParser) {
         parser.state = ValhallaIncompleteState{.Type}
         return
     }
-
     
     type,ok := endian.get_u16(available[:2],.Big)
     
@@ -131,19 +131,6 @@ parse_type :: proc(parser:^ValhallaParser) {
     parser.type = Protocol.ValhallaMessageType(type)
 
     parser.state = ValhallaCompleteState{.Type}
-}
-
-parse_request_id :: proc(parser:^ValhallaParser) {
-    available := Memory.buffer_available(parser.buffer)
-
-    if len(available) < 16{
-        parser.state = ValhallaIncompleteState{.RequestId}
-        return
-    }
-
-    copy(parser.req_id[:],available[:16])
-    
-    parser.state = ValhallaCompleteState{.RequestId}
 }
 
 parse_payload_length :: proc(parser:^ValhallaParser){
@@ -171,7 +158,6 @@ parse_payload_length :: proc(parser:^ValhallaParser){
 
     parser.state = ValhallaCompleteState{.PayloadLength}
 }
-
 
 
 parse_payload :: proc(parser:^ValhallaParser) -> u32{
@@ -220,9 +206,6 @@ parser_state_machine :: proc(parser:^ValhallaParser){
             case .Type:
                 parse_type(parser)
 
-            case .RequestId:
-                parse_request_id(parser)
-
             case .PayloadLength:
                 parse_payload_length(parser)
 
@@ -253,10 +236,6 @@ parser_state_machine :: proc(parser:^ValhallaParser){
 
             case .Type:
                 Memory.buffer_advance_read(parser.buffer, 2)
-                parser.state = ValhallaIncompleteState{.RequestId}
-
-            case .RequestId:
-                Memory.buffer_advance_read(parser.buffer, 16)
                 parser.state = ValhallaIncompleteState{.PayloadLength}
 
             case .PayloadLength:
@@ -271,8 +250,4 @@ parser_state_machine :: proc(parser:^ValhallaParser){
             return
         }
     }
-}
-
-parser_build_message :: proc(parser: ^ValhallaParser){
-    
 }

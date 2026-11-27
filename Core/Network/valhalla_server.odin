@@ -9,11 +9,11 @@ import "../Memory"
 
 ValhallaServer :: struct {
     listner : nbio.TCP_Socket,
-    connections : xar.Freelist_Array(Connection, 64),
+    connections : xar.Freelist_Array(ValhallaConnection, 64),
     buffer_pool : Memory.BufferPool
 }
 
-create_server :: proc (ip_addr: nbio.IP4_Address = nbio.IP4_Loopback, port: int, allocator : mem.Allocator) -> (ValhallaServer,nbio.Network_Error) {
+create_server :: proc (ip_addr: nbio.IP4_Address = nbio.IP4_Loopback, port: int, allocator :mem.Allocator = context.allocator) -> (ValhallaServer,nbio.Network_Error) {
     server : ValhallaServer
     
     // creating the listeing endpoint
@@ -47,4 +47,12 @@ listen_server :: proc(server : ^ValhallaServer) -> nbio.General_Error{
     return nil
 }
 
+destroy_server :: proc(server: ^ValhallaServer){
+    it := xar.iterator(&server.connections)
+    
+    for conn, idx in xar.iterate_by_ptr(&it){
+        destroy_connection(conn,server)
+    }    
 
+    Memory.buffer_pool_destroy(&server.buffer_pool)
+}
