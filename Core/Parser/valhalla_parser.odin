@@ -1,253 +1,198 @@
-package Parser 
+package Parser
 
-import "core:encoding/endian"
-import "core:encoding/uuid"
 import "../Memory"
 import "../Protocol"
 
-ValhallaParserPhase:: enum {
-    Magic,
-    Version,
-    Type,
-    PayloadLength,
-    Payload,
+ValhallaParserPhase :: enum {
+	Header,
+	Metadata,
+	Payload,
 }
 
-ValhallaIncompleteState :: struct{
-    phase : ValhallaParserPhase
+ValhallaIncompleteState :: struct {
+	phase: ValhallaParserPhase,
 }
 
 ValhallaCompleteState :: struct {
-    phase : ValhallaParserPhase
+	phase: ValhallaParserPhase,
 }
 
 ValhallaParserError :: enum {
-    InvalidMagicBytes,
-    InvalidVersion,
-    InvalidType,
-    InvalidPayloadLength,
-    InvalidPayload
+	InvalidMagicBytes,
+	InvalidVersion,
+	InvalidFlags,
+	InvalidType,
+	InvalidMetadataLength,
+	InvalidPayloadLength,
+	InvalidFrameLength,
+	InvalidMetadata,
+	InvalidPayload,
 }
 
-ValhallaParserState :: union{
-    ValhallaIncompleteState,
-    ValhallaCompleteState,
-    ValhallaParserError
+ValhallaParserState :: union {
+	ValhallaIncompleteState,
+	ValhallaCompleteState,
+	ValhallaParserError,
 }
+
 ValhallaParser :: struct {
-    buffer : ^Memory.Buffer, // owned by the connection not the parser 
-    state : ValhallaParserState,
-    type : Protocol.ValhallaMessageType,
-    req_id : uuid.Identifier,
-    payload_length : u32,
-    payload : Memory.Buffer
+	buffer: ^Memory.Buffer,
+	state: ValhallaParserState,
+	header: Protocol.ValhallaHeader,
+	metadata: Memory.Buffer,
+	payload: Memory.Buffer,
+	limits: Protocol.ValhallaFrameLimits,
 }
 
-create_vault_parser :: proc(buffer : ^Memory.Buffer) -> ValhallaParser{
-
-    return ValhallaParser{
-        buffer,
-        (ValhallaIncompleteState){.Magic},
-        {},
-        {},
-        0,
-        {}
-    }
+create_vault_parser :: proc(
+	buffer: ^Memory.Buffer,
+	limits := Protocol.DEFAULT_FRAME_LIMITS,
+) -> ValhallaParser {
+	return ValhallaParser{
+		buffer = buffer,
+		state = ValhallaIncompleteState{.Header},
+		limits = limits,
+	}
 }
 
-reset_vault_parser :: proc(parser : ^ValhallaParser){
-    Memory.buffer_reset(parser.buffer)
-    parser_reset_message(parser)
+reset_vault_parser :: proc(parser: ^ValhallaParser) {
+	Memory.buffer_reset(parser.buffer)
+	parser_reset_message(parser)
 }
 
 parser_reset_message :: proc(parser: ^ValhallaParser) {
-    if parser.payload.data != nil {
-        delete(parser.payload.data)
-    }
-    parser.payload = {}
-    parser.type = {}
-    parser.req_id = {}
-    parser.payload_length = 0
-    parser.state = (ValhallaIncompleteState){.Magic}
+	destroy_frame_buffers(parser)
+	parser.header = {}
+	parser.state = ValhallaIncompleteState{.Header}
 }
 
-parser_destroy :: proc(parser : ^ValhallaParser){
-    if parser.payload.data != nil {
-        delete(parser.payload.data)
-        parser.payload = {}
-    }
+parser_destroy :: proc(parser: ^ValhallaParser) {
+	destroy_frame_buffers(parser)
 }
 
-parse_magic :: proc(parser: ^ValhallaParser){
-    available := Memory.buffer_available(parser.buffer)
-
-    if len(available) < 4{
-        parser.state = ValhallaIncompleteState{.Magic}
-        return
-    }
-
-    magic,ok := endian.get_u32(available[:4],.Big)
-
-    if !ok || magic != Protocol.MAGIC{
-        parser.state = .InvalidMagicBytes
-        return
-    }
-
-    parser.state = ValhallaCompleteState{.Magic}
+destroy_frame_buffers :: proc(parser: ^ValhallaParser) {
+	if parser.metadata.data != nil {
+		delete(parser.metadata.data)
+		parser.metadata = {}
+	}
+	if parser.payload.data != nil {
+		delete(parser.payload.data)
+		parser.payload = {}
+	}
 }
 
-parse_version :: proc(parser:^ValhallaParser){
-    
-    available := Memory.buffer_available(parser.buffer)
-
-    if len(available) < 1{
-        parser.state = ValhallaIncompleteState{.Version}
-        return
-    }
-
-    version := available[0]
-    if version != 1{
-        parser.state = .InvalidVersion
-        return
-    }
-
-    parser.state = ValhallaCompleteState{.Version}
-}
-parse_type :: proc(parser:^ValhallaParser) {
-    available := Memory.buffer_available(parser.buffer)
-    
-    if len(available) < 2{
-        parser.state = ValhallaIncompleteState{.Type}
-        return
-    }
-    
-    type,ok := endian.get_u16(available[:2],.Big)
-    
-    if !ok || type > u16(max(Protocol.ValhallaMessageType)) || type < u16(min(Protocol.ValhallaMessageType)){
-        parser.state = .InvalidType
-        return
-    }
-
-    parser.type = Protocol.ValhallaMessageType(type)
-
-    parser.state = ValhallaCompleteState{.Type}
+parse_header :: proc(parser: ^ValhallaParser) {
+	available := Memory.buffer_available(parser.buffer)
+	header, status, err := Protocol.decode_header(available, parser.limits)
+	switch status {
+	case .NeedMore:
+		parser.state = ValhallaIncompleteState{.Header}
+	case .Invalid:
+		parser.state = header_error_to_parser_error(err)
+	case .Complete:
+		parser.header = header
+		parser.state = ValhallaCompleteState{.Header}
+	}
 }
 
-parse_payload_length :: proc(parser:^ValhallaParser){
-
-    available := Memory.buffer_available(parser.buffer)
-    
-    if len(available) < 4 {
-        parser.state = ValhallaIncompleteState{.PayloadLength}
-        return
-    }
-    
-    payload_length, ok := endian.get_u32(available[:4],.Big)
-
-    if !ok{
-        parser.state = .InvalidPayloadLength
-        return
-    }
-
-    parser.payload_length = payload_length
-
-    if parser.payload.data != nil {
-        delete(parser.payload.data)
-    }
-    parser.payload = Memory.buffer_create(payload_length)
-
-    parser.state = ValhallaCompleteState{.PayloadLength}
+header_error_to_parser_error :: proc(err: Protocol.ValhallaHeaderError) -> ValhallaParserError {
+	switch err {
+	case .InvalidMagic:
+		return .InvalidMagicBytes
+	case .InvalidVersion:
+		return .InvalidVersion
+	case .InvalidFlags:
+		return .InvalidFlags
+	case .InvalidType:
+		return .InvalidType
+	case .MetadataTooLarge:
+		return .InvalidMetadataLength
+	case .PayloadTooLarge:
+		return .InvalidPayloadLength
+	case .FrameTooLarge:
+		return .InvalidFrameLength
+	case .None:
+		return .InvalidFrameLength
+	}
+	return .InvalidFrameLength
 }
 
+parse_metadata :: proc(parser: ^ValhallaParser) {
+	available := Memory.buffer_available(parser.buffer)
+	remaining := parser.header.metadata_length - parser.metadata.write_position
+	count := min(u32(len(available)), remaining)
+	if count > 0 {
+		Memory.buffer_write(&parser.metadata, available[:count])
+		Memory.buffer_advance_read(parser.buffer, count)
+	}
 
-parse_payload :: proc(parser:^ValhallaParser) -> u32{
+	if parser.metadata.write_position != parser.header.metadata_length {
+		parser.state = ValhallaIncompleteState{.Metadata}
+		return
+	}
 
-    available := Memory.buffer_available(parser.buffer)
-    
-    if parser.payload_length == 0 {
-        parser.state = ValhallaCompleteState{.Payload}
-        return 0
-    }
-
-    if parser.payload.write_position == parser.payload_length {
-        parser.state = ValhallaCompleteState{.Payload}
-        return 0
-    }
-
-    limit := min(u32(len(available)), parser.payload_length - parser.payload.write_position)
-    if limit == 0 {
-        parser.state = ValhallaIncompleteState{.Payload}
-        return 0
-    }
-
-    Memory.buffer_write(&parser.payload,available[:limit])
-    Memory.buffer_advance_read(parser.buffer, limit)
-
-    if parser.payload.write_position == parser.payload_length {
-        parser.state = ValhallaCompleteState{.Payload}
-    } else {
-        parser.state = ValhallaIncompleteState{.Payload}
-    }
-    return limit
+	if !Protocol.validate_metadata(
+		parser.header.type,
+		Memory.buffer_available(&parser.metadata),
+		parser.header.payload_length,
+	) {
+		parser.state = .InvalidMetadata
+		return
+	}
+	parser.state = ValhallaCompleteState{.Metadata}
 }
 
+parse_payload :: proc(parser: ^ValhallaParser) {
+	available := Memory.buffer_available(parser.buffer)
+	remaining := u32(parser.header.payload_length) - parser.payload.write_position
+	count := min(u32(len(available)), remaining)
+	if count > 0 {
+		Memory.buffer_write(&parser.payload, available[:count])
+		Memory.buffer_advance_read(parser.buffer, count)
+	}
 
-parser_state_machine :: proc(parser:^ValhallaParser){
-    for {
-        switch state in parser.state {
-        case ValhallaIncompleteState:
-            switch state.phase {
-            case .Magic:
-                parse_magic(parser)
+	if parser.payload.write_position != u32(parser.header.payload_length) {
+		parser.state = ValhallaIncompleteState{.Payload}
+		return
+	}
+	parser.state = ValhallaCompleteState{.Payload}
+}
 
-            case .Version:
-                parse_version(parser)
+parser_state_machine :: proc(parser: ^ValhallaParser) {
+	for {
+		switch state in parser.state {
+		case ValhallaIncompleteState:
+			switch state.phase {
+			case .Header:
+				parse_header(parser)
+			case .Metadata:
+				parse_metadata(parser)
+			case .Payload:
+				parse_payload(parser)
+			}
 
-            case .Type:
-                parse_type(parser)
+			switch next in parser.state {
+			case ValhallaCompleteState:
+				continue
+			case ValhallaIncompleteState, ValhallaParserError:
+				return
+			}
 
-            case .PayloadLength:
-                parse_payload_length(parser)
+		case ValhallaCompleteState:
+			switch state.phase {
+			case .Header:
+				Memory.buffer_advance_read(parser.buffer, Protocol.VALHALLA_HEADER_SIZE)
+				parser.metadata = Memory.buffer_create(parser.header.metadata_length)
+				parser.payload = Memory.buffer_create(u32(parser.header.payload_length))
+				parser.state = ValhallaIncompleteState{.Metadata}
+			case .Metadata:
+				parser.state = ValhallaIncompleteState{.Payload}
+			case .Payload:
+				return
+			}
 
-            case .Payload:
-                parse_payload(parser)
-            }
-
-            switch result in parser.state {
-            case ValhallaCompleteState:
-                continue
-
-            case ValhallaIncompleteState:
-                return
-
-            case ValhallaParserError:
-                return
-            }
-
-        case ValhallaCompleteState:
-            switch state.phase {
-            case .Magic:
-                Memory.buffer_advance_read(parser.buffer, 4)
-                parser.state = ValhallaIncompleteState{.Version}
-
-            case .Version:
-                Memory.buffer_advance_read(parser.buffer, 1)
-                parser.state = ValhallaIncompleteState{.Type}
-
-            case .Type:
-                Memory.buffer_advance_read(parser.buffer, 2)
-                parser.state = ValhallaIncompleteState{.PayloadLength}
-
-            case .PayloadLength:
-                Memory.buffer_advance_read(parser.buffer, 4)
-                parser.state = ValhallaIncompleteState{.Payload}
-
-            case .Payload:
-                return
-            }
-
-        case ValhallaParserError:
-            return
-        }
-    }
+		case ValhallaParserError:
+			return
+		}
+	}
 }

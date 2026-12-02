@@ -5,43 +5,47 @@ import "../Core/Memory"
 import "../Core/Parser"
 import "../Core/Protocol"
 
-import "core:encoding/endian"
 import "core:testing"
 
-make_ping_packet :: proc() -> [Protocol.VALHALLA_HEADER_SIZE]u8 {
-	packet: [Protocol.VALHALLA_HEADER_SIZE]u8
-	endian.put_u32(packet[0:4], .Big, Protocol.MAGIC)
-	packet[4] = Protocol.VERSION
-	endian.put_u16(packet[5:7], .Big, u16(Protocol.ValhallaMessageType.PING))
-	endian.put_u32(packet[7:Protocol.VALHALLA_HEADER_SIZE], .Big, 0)
+make_ping_packet :: proc() -> []u8 {
+	packet := make([]u8, Protocol.VALHALLA_HEADER_SIZE + 2)
+	header := Protocol.ValhallaHeader{
+		magic = Protocol.MAGIC,
+		version = Protocol.VERSION,
+		type = .PING,
+		request_id = 7,
+		metadata_length = 2,
+	}
+	Protocol.encode_header(header, packet[:Protocol.VALHALLA_HEADER_SIZE])
+	packet[Protocol.VALHALLA_HEADER_SIZE] = '{'
+	packet[Protocol.VALHALLA_HEADER_SIZE + 1] = '}'
 	return packet
 }
 
 expect_pong_response :: proc(t: ^testing.T, buffer: ^Memory.Buffer) {
 	response := Memory.buffer_available(buffer)
-	testing.expect_value(t, len(response), Protocol.VALHALLA_HEADER_SIZE)
-	if len(response) != Protocol.VALHALLA_HEADER_SIZE {
+	testing.expect_value(t, len(response), Protocol.VALHALLA_HEADER_SIZE + 2)
+	if len(response) != Protocol.VALHALLA_HEADER_SIZE + 2 {
 		return
 	}
 
-	magic, magic_ok := endian.get_u32(response[0:4], .Big)
-	testing.expect(t, magic_ok)
-	testing.expect_value(t, magic, Protocol.MAGIC)
-	testing.expect_value(t, response[4], Protocol.VERSION)
-
-	message_type, type_ok := endian.get_u16(response[5:7], .Big)
-	testing.expect(t, type_ok)
-	testing.expect_value(t, message_type, u16(Protocol.ValhallaMessageType.PONG))
-
-	payload_length, length_ok := endian.get_u32(response[7:11], .Big)
-	testing.expect(t, length_ok)
-	testing.expect_value(t, payload_length, u32(0))
+	header, status, err := Protocol.decode_header(response)
+	testing.expect_value(t, status, Protocol.ValhallaHeaderDecodeStatus.Complete)
+	testing.expect_value(t, err, Protocol.ValhallaHeaderError.None)
+	testing.expect_value(t, header.magic, Protocol.MAGIC)
+	testing.expect_value(t, header.version, Protocol.VERSION)
+	testing.expect_value(t, header.type, Protocol.ValhallaMessageType.PONG)
+	testing.expect_value(t, header.request_id, u64(7))
+	testing.expect_value(t, header.metadata_length, u32(2))
+	testing.expect_value(t, header.payload_length, u64(0))
+	testing.expect_value(t, response[Protocol.VALHALLA_HEADER_SIZE], u8('{'))
+	testing.expect_value(t, response[Protocol.VALHALLA_HEADER_SIZE + 1], u8('}'))
 }
 
 @(test)
 test_ping_dispatch_serializes_pong_without_overwriting_queued_request :: proc(t: ^testing.T) {
-	request_buffer := Memory.buffer_create(64)
-	response_buffer := Memory.buffer_create(64)
+	request_buffer := Memory.buffer_create(128)
+	response_buffer := Memory.buffer_create(128)
 	defer delete(request_buffer.data)
 	defer delete(response_buffer.data)
 
@@ -49,8 +53,9 @@ test_ping_dispatch_serializes_pong_without_overwriting_queued_request :: proc(t:
 	defer Parser.parser_destroy(&parser)
 
 	packet := make_ping_packet()
-	testing.expect(t, Memory.buffer_write(&request_buffer, packet[:]))
-	testing.expect(t, Memory.buffer_write(&request_buffer, packet[:]))
+	defer delete(packet)
+	testing.expect(t, Memory.buffer_write(&request_buffer, packet))
+	testing.expect(t, Memory.buffer_write(&request_buffer, packet))
 
 	ctx := Dispatcher.DispatchingContext{
 		parser = &parser,
@@ -91,6 +96,7 @@ test_ping_dispatch_waits_for_remaining_request_bytes :: proc(t: ^testing.T) {
 	defer Parser.parser_destroy(&parser)
 
 	packet := make_ping_packet()
+	defer delete(packet)
 	testing.expect(t, Memory.buffer_write(&request_buffer, packet[:5]))
 
 	ctx := Dispatcher.DispatchingContext{

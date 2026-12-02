@@ -1,34 +1,36 @@
-package Serializer 
+package Serializer
 
-import "core:encoding/endian"
 import "../Protocol"
 import "../Memory"
 
-// TODO : Serialize the request payload 
-serialize_payload :: proc(message : ^Protocol.ValhallaMessage ,payload: ^Memory.Buffer) -> (ok: bool){
-    switch message.header.type{
-        case .PING:
-            break
-        case .PONG:
-            break
-        case .ERROR:
-            break
-    }
-
-    return true
-}
-
 serialize_message :: proc(message: ^Protocol.ValhallaMessage, buffer: ^Memory.Buffer) -> bool {
-    if message.header.payload_length != 0 || len(buffer.data) < Protocol.VALHALLA_HEADER_SIZE {
+    metadata_length := len(message.metadata)
+    payload_length := len(message.payload)
+    if u64(metadata_length) > u64(Protocol.DEFAULT_FRAME_LIMITS.max_metadata_size) ||
+       u64(payload_length) > Protocol.DEFAULT_FRAME_LIMITS.max_payload_size {
         return false
     }
 
-    header: [Protocol.VALHALLA_HEADER_SIZE]u8
-    endian.put_u32(header[0:4], .Big, message.header.magic)
-    header[4] = message.header.version
-    endian.put_u16(header[5:7], .Big, u16(message.header.type))
-    endian.put_u32(header[7:Protocol.VALHALLA_HEADER_SIZE], .Big, message.header.payload_length)
+    frame_header := message.header
+    frame_header.metadata_length = u32(metadata_length)
+    frame_header.payload_length = u64(payload_length)
+    if Protocol.validate_header(frame_header, Protocol.DEFAULT_FRAME_LIMITS) != .None ||
+       !Protocol.validate_metadata(frame_header.type, message.metadata, frame_header.payload_length) {
+        return false
+    }
+
+    frame_length := Protocol.VALHALLA_HEADER_SIZE + metadata_length + payload_length
+    if len(buffer.data) < frame_length {
+        return false
+    }
+
+    encoded_header: [Protocol.VALHALLA_HEADER_SIZE]u8
+    if !Protocol.encode_header(frame_header, encoded_header[:]) {
+        return false
+    }
 
     Memory.buffer_reset(buffer)
-    return Memory.buffer_write(buffer, header[:])
+    return Memory.buffer_write(buffer, encoded_header[:]) &&
+           Memory.buffer_write(buffer, message.metadata) &&
+           Memory.buffer_write(buffer, message.payload)
 }

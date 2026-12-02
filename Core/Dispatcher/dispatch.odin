@@ -14,9 +14,10 @@ DispatchingContext :: struct {
 
 parser_error_to_protocol :: proc(err: Parser.ValhallaParserError) -> Protocol.ValhallaErrorType {
     switch err {
-    case .InvalidPayload, .InvalidPayloadLength:
+    case .InvalidPayload, .InvalidPayloadLength, .InvalidMetadataLength,
+         .InvalidFrameLength, .InvalidMetadata:
         return .INVALID_PAYLOAD
-    case .InvalidMagicBytes, .InvalidVersion, .InvalidType:
+    case .InvalidMagicBytes, .InvalidVersion, .InvalidFlags, .InvalidType:
         return .INVALID_REQUEST
     }
     return .INVALID_REQUEST
@@ -38,18 +39,18 @@ parse_request :: proc(ctx: ^DispatchingContext) -> (complete: bool, err: Maybe(P
 
 build_request_from_parser :: proc(ctx: ^DispatchingContext) {
     parser := ctx.parser
-    header := &ctx.message.req.header
-    header.magic = Protocol.MAGIC
-    header.version = Protocol.VERSION
-    header.type = parser.type
-    header.payload_length = parser.payload_length
+    ctx.message.req.header = parser.header
+    ctx.message.req.metadata = Memory.buffer_available(&parser.metadata)
+    ctx.message.req.payload = Memory.buffer_available(&parser.payload)
 }
 
 dispatch_request :: proc(ctx: ^DispatchingContext) -> Maybe(Protocol.ValhallaErrorType) {
-    switch ctx.message.req.header.type {
+    #partial switch ctx.message.req.header.type {
     case .PING:
         Handler.ping_handler(&ctx.message)
     case .ERROR, .PONG:
+        return Protocol.ValhallaErrorType.INVALID_REQUEST
+    case:
         return Protocol.ValhallaErrorType.INVALID_REQUEST
     }
 
@@ -66,11 +67,6 @@ dispatch :: proc(ctx: ^DispatchingContext) -> (complete: bool, err: Maybe(Protoc
     }
 
     build_request_from_parser(ctx)
-    ok := Serializer.serialize_payload(&ctx.message.req, &ctx.parser.payload)
-    if !ok{
-        return true, Protocol.ValhallaErrorType.INVALID_PAYLOAD
-    }
-
     err = dispatch_request(ctx)
     if err != nil {
         return true, err
