@@ -3,7 +3,11 @@ package Tests
 import "../Core/Network"
 import "../Core/Protocol"
 
+import "core:encoding/json"
+import "core:fmt"
 import "core:net"
+import "core:os"
+import "core:path/filepath"
 import "core:thread"
 import "core:testing"
 
@@ -11,7 +15,32 @@ Client_Test_Server :: struct {
 	listener: net.TCP_Socket,
 	request_type: Protocol.ValhallaMessageType,
 	request_id: u64,
+	request_payload_length: u64,
+	large_response: bool,
 	failed: bool,
+}
+
+Client_Transfer_Test_Server :: struct {
+	listener: net.TCP_Socket,
+	failed: bool,
+	received: [9]u8,
+	received_length: int,
+	chunk_count: int,
+}
+
+Client_Test_Transfer_Data_Metadata :: struct {
+	transfer_id: string,
+	offset: i64,
+	length: i64,
+}
+
+Client_Test_Upload_Complete_Metadata :: struct {
+	transfer_id: string,
+	size: i64,
+}
+
+Client_Test_Download_Request_Metadata :: struct {
+	path: string,
 }
 
 read_test_socket_exact :: proc(socket: net.TCP_Socket, buffer: []u8) -> bool {
@@ -24,6 +53,63 @@ read_test_socket_exact :: proc(socket: net.TCP_Socket, buffer: []u8) -> bool {
 		offset += read
 	}
 	return true
+}
+
+send_test_socket_all :: proc(socket: net.TCP_Socket, buffer: []u8) -> bool {
+	offset := 0
+	for offset < len(buffer) {
+		written, err := net.send_tcp(socket, buffer[offset:])
+		if err != .None || written <= 0 {
+			return false
+		}
+		offset += written
+	}
+	return true
+}
+
+read_test_frame :: proc(
+	socket: net.TCP_Socket,
+) -> (header: Protocol.ValhallaHeader, body: []u8, ok: bool) {
+	encoded_header: [Protocol.VALHALLA_HEADER_SIZE]u8
+	if !read_test_socket_exact(socket, encoded_header[:]) {
+		return {}, nil, false
+	}
+	decoded_header, status, header_err := Protocol.decode_header(encoded_header[:])
+	if status != .Complete || header_err != .None {
+		return {}, nil, false
+	}
+	body_length := int(decoded_header.metadata_length + u32(decoded_header.payload_length))
+	body_data, allocation_err := make([]u8, body_length)
+	if allocation_err != nil {
+		return {}, nil, false
+	}
+	if !read_test_socket_exact(socket, body_data) {
+		delete(body_data)
+		return {}, nil, false
+	}
+	return decoded_header, body_data, true
+}
+
+send_test_frame :: proc(
+	socket: net.TCP_Socket,
+	message_type: Protocol.ValhallaMessageType,
+	request_id: u64,
+	metadata: string,
+	payload: []u8 = nil,
+) -> bool {
+	header := Protocol.ValhallaHeader{
+		magic = Protocol.MAGIC,
+		version = Protocol.VERSION,
+		type = message_type,
+		request_id = request_id,
+		metadata_length = u32(len(metadata)),
+		payload_length = u64(len(payload)),
+	}
+	encoded_header: [Protocol.VALHALLA_HEADER_SIZE]u8
+	return Protocol.encode_header(header, encoded_header[:]) &&
+	       send_test_socket_all(socket, encoded_header[:]) &&
+	       send_test_socket_all(socket, transmute([]u8)metadata) &&
+	       send_test_socket_all(socket, payload)
 }
 
 client_test_server_thread :: proc(thread: ^thread.Thread) {
@@ -55,6 +141,41 @@ client_test_server_thread :: proc(thread: ^thread.Thread) {
 	}
 	server.request_type = header.type
 	server.request_id = header.request_id
+	server.request_payload_length = header.payload_length
+
+	if server.large_response {
+		response_metadata := `{"transfer_id":"client-test","offset":0,"length":12000}`
+		response_header := Protocol.ValhallaHeader{
+			magic = Protocol.MAGIC,
+			version = Protocol.VERSION,
+			type = .DOWNLOAD_DATA,
+			request_id = header.request_id,
+			metadata_length = u32(len(response_metadata)),
+			payload_length = 12000,
+		}
+		encoded_header: [Protocol.VALHALLA_HEADER_SIZE]u8
+		if !Protocol.encode_header(response_header, encoded_header[:]) ||
+		   !send_test_socket_all(socket, encoded_header[:]) ||
+		   !send_test_socket_all(socket, transmute([]u8)response_metadata) {
+			server.failed = true
+			return
+		}
+
+		payload: [1024]u8
+		offset := 0
+		for offset < 12000 {
+			chunk_length := min(len(payload), 12000 - offset)
+			for index in 0..<chunk_length {
+				payload[index] = u8((offset + index) % 251)
+			}
+			if !send_test_socket_all(socket, payload[:chunk_length]) {
+				server.failed = true
+				return
+			}
+			offset += chunk_length
+		}
+		return
+	}
 
 	response: [Protocol.VALHALLA_HEADER_SIZE + 2]u8
 	response_header := Protocol.ValhallaHeader{
@@ -72,6 +193,165 @@ client_test_server_thread :: proc(thread: ^thread.Thread) {
 	response[Protocol.VALHALLA_HEADER_SIZE + 1] = '}'
 	written, send_err := net.send_tcp(socket, response[:])
 	if send_err != .None || written != len(response) {
+		server.failed = true
+	}
+}
+
+client_upload_test_server_thread :: proc(thread: ^thread.Thread) {
+	server := cast(^Client_Transfer_Test_Server)thread.user_args[0]
+	socket, _, accept_err := net.accept_tcp(server.listener)
+	if accept_err != .None {
+		server.failed = true
+		return
+	}
+	defer net.close(socket)
+
+	request_header, request_body, request_ok := read_test_frame(socket)
+	if !request_ok {
+		server.failed = true
+		return
+	}
+	valid_metadata := Protocol.validate_metadata(
+		request_header.type,
+		request_body[:request_header.metadata_length],
+		request_header.payload_length,
+	)
+	valid_request := request_header.type == .UPLOAD_REQUEST && valid_metadata
+	delete(request_body)
+	if !valid_request {
+		server.failed = true
+		return
+	}
+	accepted_sent := send_test_frame(
+		socket,
+		.UPLOAD_ACCEPTED,
+		request_header.request_id,
+		`{"transfer_id":"upload-test","chunk_size":4}`,
+	)
+	if !accepted_sent {
+		server.failed = true
+		return
+	}
+
+	for {
+		header, body, frame_ok := read_test_frame(socket)
+		if !frame_ok {
+			server.failed = true
+			return
+		}
+		metadata := body[:header.metadata_length]
+		payload := body[header.metadata_length:]
+		#partial switch header.type {
+		case .UPLOAD_DATA:
+			if !Protocol.validate_metadata(header.type, metadata, header.payload_length) {
+				delete(body)
+				server.failed = true
+				return
+			}
+			data: Client_Test_Transfer_Data_Metadata
+			unmarshal_err := json.unmarshal(metadata, &data, .JSON)
+			data_valid := unmarshal_err == nil &&
+			              data.transfer_id == "upload-test" &&
+			              data.offset == i64(server.received_length) &&
+			              data.length == i64(len(payload)) &&
+			              len(payload) <= len(server.received) - server.received_length
+			delete(data.transfer_id, context.allocator)
+			if !data_valid {
+				delete(body)
+				server.failed = true
+				return
+			}
+			copy(
+				server.received[server.received_length:],
+				payload,
+			)
+			server.received_length += len(payload)
+			server.chunk_count += 1
+		case .UPLOAD_COMPLETE:
+			complete: Client_Test_Upload_Complete_Metadata
+			unmarshal_err := json.unmarshal(metadata, &complete, .JSON)
+			complete_valid := unmarshal_err == nil &&
+			                  complete.transfer_id == "upload-test" &&
+			                  complete.size == i64(server.received_length)
+			delete(complete.transfer_id, context.allocator)
+			delete(body)
+			result_sent := send_test_frame(
+				socket,
+				.UPLOAD_RESULT,
+				header.request_id,
+				`{"transfer_id":"upload-test","success":true,"path":"remote.bin","message":""}`,
+			)
+			if !complete_valid || !result_sent {
+				server.failed = true
+			}
+			return
+		case:
+			delete(body)
+			server.failed = true
+			return
+		}
+		delete(body)
+	}
+}
+
+client_download_test_server_thread :: proc(thread: ^thread.Thread) {
+	server := cast(^Client_Transfer_Test_Server)thread.user_args[0]
+	socket, _, accept_err := net.accept_tcp(server.listener)
+	if accept_err != .None {
+		server.failed = true
+		return
+	}
+	defer net.close(socket)
+
+	request_header, request_body, request_ok := read_test_frame(socket)
+	if !request_ok {
+		server.failed = true
+		return
+	}
+	request_metadata := request_body[:request_header.metadata_length]
+	request: Client_Test_Download_Request_Metadata
+	unmarshal_err := json.unmarshal(request_metadata, &request, .JSON)
+	delete(request_body)
+	request_valid := unmarshal_err == nil && request.path == "remote.bin"
+	delete(request.path, context.allocator)
+	accepted_sent := send_test_frame(
+		socket,
+		.DOWNLOAD_ACCEPTED,
+		request_header.request_id,
+		`{"transfer_id":"download-test","path":"remote.bin","size":9,"chunk_size":4}`,
+	)
+	if request_header.type != .DOWNLOAD_REQUEST || !request_valid || !accepted_sent {
+		server.failed = true
+		return
+	}
+
+	payload := []u8{0, 1, 2, 3, 4, 5, 6, 7, 8}
+	for offset := 0; offset < len(payload); {
+		chunk_length := min(4, len(payload) - offset)
+		metadata := fmt.tprintf(
+			`{{"transfer_id":"download-test","offset":%d,"length":%d}}`,
+			offset,
+			chunk_length,
+		)
+		if !send_test_frame(
+			socket,
+			.DOWNLOAD_DATA,
+			request_header.request_id,
+			metadata,
+			payload[offset:offset + chunk_length],
+		) {
+			server.failed = true
+			return
+		}
+		offset += chunk_length
+		server.chunk_count += 1
+	}
+	if !send_test_frame(
+		socket,
+		.DOWNLOAD_COMPLETE,
+		request_header.request_id,
+		`{"transfer_id":"download-test","size":9}`,
+	) {
 		server.failed = true
 	}
 }
@@ -210,4 +490,187 @@ test_client_connects_sends_and_receives_correlated_messages :: proc(t: ^testing.
 	testing.expect_value(t, server.request_id, request_id)
 	testing.expect_value(t, response.header.type, Protocol.ValhallaMessageType.PONG)
 	testing.expect_value(t, response.header.request_id, request_id)
+}
+
+@(test)
+test_client_sends_and_receives_large_frames_incrementally :: proc(t: ^testing.T) {
+	listener, listen_err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	testing.expect(t, listen_err == nil)
+	if listen_err != nil {
+		return
+	}
+	defer net.close(listener)
+
+	endpoint, endpoint_err := net.bound_endpoint(listener)
+	testing.expect(t, endpoint_err == nil)
+	if endpoint_err != nil {
+		return
+	}
+
+	server := Client_Test_Server{listener = listener, large_response = true}
+	server_thread := thread.create(client_test_server_thread)
+	server_thread.user_args[0] = rawptr(&server)
+	thread.start(server_thread)
+	defer thread.destroy(server_thread)
+
+	client, connect_err := Network.create_client(endpoint)
+	testing.expect(t, !Network.client_error_occurred(connect_err))
+	if Network.client_error_occurred(connect_err) {
+		return
+	}
+	defer Network.destroy_client(&client)
+
+	request_metadata := `{"transfer_id":"client-test","offset":0,"length":10000}`
+	request_payload, allocation_err := make([]u8, 10000, context.allocator)
+	testing.expect(t, allocation_err == nil)
+	if allocation_err != nil {
+		return
+	}
+	defer delete(request_payload, context.allocator)
+	for _, index in request_payload {
+		request_payload[index] = u8(index % 251)
+	}
+
+	request_id, send_err := Network.client_send_request(
+		&client,
+		.UPLOAD_DATA,
+		transmute([]u8)request_metadata,
+		request_payload,
+	)
+	testing.expect(t, !Network.client_error_occurred(send_err))
+	if Network.client_error_occurred(send_err) {
+		return
+	}
+
+	response, receive_err := Network.client_receive_message(&client)
+	testing.expect(t, !Network.client_error_occurred(receive_err))
+	if Network.client_error_occurred(receive_err) {
+		return
+	}
+	defer Network.destroy_client_message(&client, &response)
+
+	thread.join(server_thread)
+	testing.expect(t, !server.failed)
+	testing.expect_value(t, server.request_type, Protocol.ValhallaMessageType.UPLOAD_DATA)
+	testing.expect_value(t, server.request_payload_length, u64(10000))
+	testing.expect_value(t, response.header.type, Protocol.ValhallaMessageType.DOWNLOAD_DATA)
+	testing.expect_value(t, response.header.request_id, request_id)
+	testing.expect_value(t, len(response.payload), 12000)
+	testing.expect_value(t, response.payload[0], u8(0))
+	testing.expect_value(t, response.payload[4095], u8(4095 % 251))
+	testing.expect_value(t, response.payload[4096], u8(4096 % 251))
+	testing.expect_value(t, response.payload[11999], u8(11999 % 251))
+}
+
+@(test)
+test_client_upload_sends_sequential_chunks_and_waits_for_result :: proc(t: ^testing.T) {
+	root := create_test_root(t)
+	if len(root) == 0 {
+		return
+	}
+	defer os.remove_all(root)
+	defer delete(root, context.allocator)
+
+	local_path, path_err := filepath.join({root, "source.bin"})
+	testing.expect(t, path_err == nil)
+	if path_err != nil {
+		return
+	}
+	defer delete(local_path, context.allocator)
+	payload := []u8{0, 1, 2, 3, 4, 5, 6, 7, 8}
+	testing.expect(t, os.write_entire_file_from_bytes(local_path, payload) == nil)
+
+	listener, listen_err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	testing.expect(t, listen_err == nil)
+	if listen_err != nil {
+		return
+	}
+	defer net.close(listener)
+	endpoint, endpoint_err := net.bound_endpoint(listener)
+	testing.expect(t, endpoint_err == nil)
+	if endpoint_err != nil {
+		return
+	}
+
+	server := Client_Transfer_Test_Server{listener = listener}
+	server_thread := thread.create(client_upload_test_server_thread)
+	server_thread.user_args[0] = rawptr(&server)
+	thread.start(server_thread)
+	defer thread.destroy(server_thread)
+
+	client, connect_err := Network.create_client(endpoint)
+	testing.expect(t, !Network.client_error_occurred(connect_err))
+	if Network.client_error_occurred(connect_err) {
+		return
+	}
+	defer Network.destroy_client(&client)
+
+	upload_err := Network.client_upload_file(&client, "remote.bin", local_path)
+	testing.expect(t, !Network.client_error_occurred(upload_err))
+	thread.join(server_thread)
+	testing.expect(t, !server.failed)
+	testing.expect_value(t, server.received_length, len(payload))
+	testing.expect_value(t, server.chunk_count, 3)
+	for byte, index in payload {
+		testing.expect_value(t, server.received[index], byte)
+	}
+}
+
+@(test)
+test_client_download_validates_chunks_and_writes_destination :: proc(t: ^testing.T) {
+	root := create_test_root(t)
+	if len(root) == 0 {
+		return
+	}
+	defer os.remove_all(root)
+	defer delete(root, context.allocator)
+
+	local_path, path_err := filepath.join({root, "download.bin"})
+	testing.expect(t, path_err == nil)
+	if path_err != nil {
+		return
+	}
+	defer delete(local_path, context.allocator)
+
+	listener, listen_err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	testing.expect(t, listen_err == nil)
+	if listen_err != nil {
+		return
+	}
+	defer net.close(listener)
+	endpoint, endpoint_err := net.bound_endpoint(listener)
+	testing.expect(t, endpoint_err == nil)
+	if endpoint_err != nil {
+		return
+	}
+
+	server := Client_Transfer_Test_Server{listener = listener}
+	server_thread := thread.create(client_download_test_server_thread)
+	server_thread.user_args[0] = rawptr(&server)
+	thread.start(server_thread)
+	defer thread.destroy(server_thread)
+
+	client, connect_err := Network.create_client(endpoint)
+	testing.expect(t, !Network.client_error_occurred(connect_err))
+	if Network.client_error_occurred(connect_err) {
+		return
+	}
+	defer Network.destroy_client(&client)
+
+	download_err := Network.client_download_file(&client, "remote.bin", local_path)
+	testing.expect(t, !Network.client_error_occurred(download_err))
+	thread.join(server_thread)
+	testing.expect(t, !server.failed)
+	testing.expect_value(t, server.chunk_count, 3)
+
+	actual, read_err := os.read_entire_file_from_path(local_path, context.allocator)
+	testing.expect(t, read_err == nil)
+	if read_err == nil {
+		defer delete(actual, context.allocator)
+		testing.expect_value(t, len(actual), 9)
+		expected_payload := []u8{0, 1, 2, 3, 4, 5, 6, 7, 8}
+		for expected, index in expected_payload {
+			testing.expect_value(t, actual[index], expected)
+		}
+	}
 }

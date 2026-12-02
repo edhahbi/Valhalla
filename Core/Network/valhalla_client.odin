@@ -4,6 +4,7 @@ import "core:mem"
 import "core:net"
 
 import "../Memory"
+import "../Parser"
 import "../Protocol"
 import "../Serializer"
 
@@ -20,6 +21,7 @@ ValhallaClientErrorCode :: enum {
 	InvalidHeader,
 	InvalidMetadata,
 	TruncatedFrame,
+	FileFailed,
 }
 
 ValhallaClientError :: struct {
@@ -31,6 +33,7 @@ ValhallaClientError :: struct {
 ValhallaClient :: struct {
 	socket: net.TCP_Socket,
 	allocator: mem.Allocator,
+	receive_buffer: Memory.Buffer,
 	next_request_id: u64,
 	connected: bool,
 }
@@ -43,8 +46,18 @@ create_client :: proc(
 		return {}, ValhallaClientError{code = .InvalidEndpoint}
 	}
 
+	receive_buffer_data, allocation_err := make(
+		[]u8,
+		int(Memory.BUFFER_SIZE),
+		allocator,
+	)
+	if allocation_err != nil {
+		return {}, ValhallaClientError{code = .AllocationFailed}
+	}
+
 	socket, dial_err := net.dial_tcp_from_endpoint(endpoint)
 	if dial_err != nil {
+		delete(receive_buffer_data, allocator)
 		return {}, ValhallaClientError{
 			code = .ConnectionFailed,
 			network_error = dial_err,
@@ -54,6 +67,7 @@ create_client :: proc(
 	client = ValhallaClient{
 		socket = socket,
 		allocator = allocator,
+		receive_buffer = Memory.Buffer{data = receive_buffer_data},
 		connected = true,
 	}
 	return client, {}
@@ -71,19 +85,40 @@ client_send_message :: proc(
 		return ValhallaClientError{code = .NotConnected}
 	}
 
-	encoded, encode_err := encode_client_message(message, client.allocator)
-	if client_error_occurred(encode_err) {
-		return encode_err
+	if u64(len(message.metadata)) > u64(Protocol.DEFAULT_FRAME_LIMITS.max_metadata_size) ||
+	   u64(len(message.payload)) > Protocol.DEFAULT_FRAME_LIMITS.max_payload_size {
+		return ValhallaClientError{code = .InvalidMessage}
 	}
-	encoded_length := len(encoded)
-	written, send_err := net.send_tcp(client.socket, encoded)
-	delete(encoded, client.allocator)
-	if send_err != .None || written != encoded_length {
+
+	frame_header := message.header
+	frame_header.metadata_length = u32(len(message.metadata))
+	frame_header.payload_length = u64(len(message.payload))
+	if Protocol.validate_header(frame_header, Protocol.DEFAULT_FRAME_LIMITS) != .None {
+		return ValhallaClientError{code = .InvalidHeader}
+	}
+	if !Protocol.validate_metadata(
+		frame_header.type,
+		message.metadata,
+		frame_header.payload_length,
+	) {
+		return ValhallaClientError{code = .InvalidMetadata}
+	}
+
+	encoded_header: [Protocol.VALHALLA_HEADER_SIZE]u8
+	if !Protocol.encode_header(frame_header, encoded_header[:]) {
+		return ValhallaClientError{code = .InvalidHeader}
+	}
+	if send_err := client_write_all(client, encoded_header[:]); client_error_occurred(send_err) {
 		close_client(client)
-		return ValhallaClientError{
-			code = .SendFailed,
-			network_error = send_err,
-		}
+		return send_err
+	}
+	if send_err := client_write_all(client, message.metadata); client_error_occurred(send_err) {
+		close_client(client)
+		return send_err
+	}
+	if send_err := client_write_all(client, message.payload); client_error_occurred(send_err) {
+		close_client(client)
+		return send_err
 	}
 	return {}
 }
@@ -121,45 +156,53 @@ client_receive_message :: proc(
 		return {}, ValhallaClientError{code = .NotConnected}
 	}
 
-	encoded_header: [Protocol.VALHALLA_HEADER_SIZE]u8
-	read_err := client_read_exact(client, encoded_header[:])
-	if client_error_occurred(read_err) {
-		close_client(client)
-		return {}, read_err
-	}
+	parser := Parser.create_vault_parser(&client.receive_buffer)
+	defer Parser.parser_destroy(&parser)
 
-	header, status, header_err := Protocol.decode_header(encoded_header[:])
-	if status != .Complete {
-		close_client(client)
-		return {}, ValhallaClientError{
-			code = .InvalidHeader,
-			header_error = header_err,
+	for {
+		Parser.parser_state_machine(&parser)
+		switch state in parser.state {
+		case Parser.ValhallaCompleteState:
+			if state.phase != .Payload {
+				close_client(client)
+				return {}, ValhallaClientError{code = .InvalidMessage}
+			}
+			message, err = copy_client_parser_message(client, &parser)
+			if client_error_occurred(err) {
+				close_client(client)
+				return {}, err
+			}
+			Memory.buffer_compact(&client.receive_buffer)
+			return
+		case Parser.ValhallaParserError:
+			close_client(client)
+			return {}, ValhallaClientError{code = client_parser_error_code(state)}
+		case Parser.ValhallaIncompleteState:
 		}
-	}
 
-	frame_length := Protocol.VALHALLA_HEADER_SIZE +
-	                int(header.metadata_length) +
-	                int(header.payload_length)
-	encoded_frame, allocation_err := make([]u8, frame_length, client.allocator)
-	if allocation_err != nil {
-		close_client(client)
-		return {}, ValhallaClientError{code = .AllocationFailed}
+		buffer := &client.receive_buffer
+		if buffer.write_position == u32(len(buffer.data)) {
+			Memory.buffer_compact(buffer)
+			if buffer.write_position == u32(len(buffer.data)) {
+				close_client(client)
+				return {}, ValhallaClientError{code = .InvalidMessage}
+			}
+		}
+		available := buffer.data[int(buffer.write_position):]
+		read, read_err := net.recv_tcp(client.socket, available)
+		if read_err != .None {
+			close_client(client)
+			return {}, ValhallaClientError{
+				code = .ReceiveFailed,
+				network_error = read_err,
+			}
+		}
+		if read == 0 {
+			close_client(client)
+			return {}, ValhallaClientError{code = .ConnectionClosed}
+		}
+		buffer.write_position += u32(read)
 	}
-	copy(encoded_frame, encoded_header[:])
-
-	read_err = client_read_exact(client, encoded_frame[Protocol.VALHALLA_HEADER_SIZE:])
-	if client_error_occurred(read_err) {
-		delete(encoded_frame, client.allocator)
-		close_client(client)
-		return {}, read_err
-	}
-
-	message, err = decode_client_frame(encoded_frame, client.allocator)
-	delete(encoded_frame, client.allocator)
-	if client_error_occurred(err) {
-		close_client(client)
-	}
-	return
 }
 
 client_request :: proc(
@@ -196,6 +239,10 @@ close_client :: proc(client: ^ValhallaClient) {
 
 destroy_client :: proc(client: ^ValhallaClient) {
 	close_client(client)
+	if client.receive_buffer.data != nil {
+		delete(client.receive_buffer.data, client.allocator)
+		client.receive_buffer = {}
+	}
 }
 
 destroy_client_message :: proc(client: ^ValhallaClient, message: ^Protocol.ValhallaMessage) {
@@ -281,20 +328,61 @@ decode_client_frame :: proc(
 	}, {}
 }
 
-client_read_exact :: proc(client: ^ValhallaClient, buffer: []u8) -> ValhallaClientError {
+client_write_all :: proc(client: ^ValhallaClient, buffer: []u8) -> ValhallaClientError {
 	offset := 0
 	for offset < len(buffer) {
-		read, read_err := net.recv_tcp(client.socket, buffer[offset:])
-		if read_err != .None {
+		written, write_err := net.send_tcp(client.socket, buffer[offset:])
+		if write_err != .None {
 			return ValhallaClientError{
-				code = .ReceiveFailed,
-				network_error = read_err,
+				code = .SendFailed,
+				network_error = write_err,
 			}
 		}
-		if read == 0 {
-			return ValhallaClientError{code = .ConnectionClosed}
+		if written <= 0 || written > len(buffer) - offset {
+			return ValhallaClientError{code = .SendFailed}
 		}
-		offset += read
+		offset += written
 	}
 	return {}
+}
+
+copy_client_parser_message :: proc(
+	client: ^ValhallaClient,
+	parser: ^Parser.ValhallaParser,
+) -> (message: Protocol.ValhallaMessage, err: ValhallaClientError) {
+	metadata_source := Memory.buffer_available(&parser.metadata)
+	payload_source := Memory.buffer_available(&parser.payload)
+	metadata, metadata_err := make([]u8, len(metadata_source), client.allocator)
+	if metadata_err != nil {
+		return {}, ValhallaClientError{code = .AllocationFailed}
+	}
+	copy(metadata, metadata_source)
+
+	payload, payload_err := make([]u8, len(payload_source), client.allocator)
+	if payload_err != nil {
+		if len(metadata) > 0 {
+			delete(metadata, client.allocator)
+		}
+		return {}, ValhallaClientError{code = .AllocationFailed}
+	}
+	copy(payload, payload_source)
+
+	return Protocol.ValhallaMessage{
+		header = parser.header,
+		metadata = metadata,
+		payload = payload,
+	}, {}
+}
+
+client_parser_error_code :: proc(err: Parser.ValhallaParserError) -> ValhallaClientErrorCode {
+	switch err {
+	case .InvalidMetadata:
+		return .InvalidMetadata
+	case .InvalidMagicBytes, .InvalidVersion, .InvalidFlags, .InvalidType,
+	     .InvalidMetadataLength, .InvalidPayloadLength, .InvalidFrameLength:
+		return .InvalidHeader
+	case .InvalidPayload:
+		return .InvalidMessage
+	}
+	return .InvalidMessage
 }

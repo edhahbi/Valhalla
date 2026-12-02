@@ -51,7 +51,9 @@ validate_metadata_object :: proc(
 		return has_bool(object, "success")
 
 	case .LIST_REQUEST:
-		return has_string(object, "path") && has_bool(object, "include_hidden")
+		return has_string(object, "path") &&
+		       has_bool(object, "include_hidden") &&
+		       optional_string(object, "cursor")
 	case .LIST_RESPONSE:
 		return has_string(object, "path") &&
 		       valid_entries(object) &&

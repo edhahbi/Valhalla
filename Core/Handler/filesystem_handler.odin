@@ -1,15 +1,20 @@
 package Handler
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:os"
+import "core:slice"
+import "core:strconv"
 import "core:time"
 
 import "../Filesystem"
+import "../Memory"
 import "../Protocol"
 
 ListRequestMetadata :: struct {
 	path: string,
 	include_hidden: bool,
+	cursor: string,
 }
 
 StatRequestMetadata :: struct {
@@ -29,6 +34,9 @@ ListResponseMetadata :: struct {
 	next_cursor: Maybe(string),
 }
 
+LIST_RESPONSE_METADATA_LIMIT :: int(Memory.BUFFER_SIZE) - Protocol.VALHALLA_HEADER_SIZE
+LIST_PAGE_ENTRY_LIMIT :: 128
+
 StatResponseMetadata :: struct {
 	path: string,
 	kind: string,
@@ -41,9 +49,21 @@ handle_list_request :: proc(
 	root_directory: string,
 ) -> Maybe(Protocol.ValhallaErrorType) {
 	request: ListRequestMetadata
-	defer delete(request.path, context.allocator)
+	defer {
+		delete(request.path, context.allocator)
+		delete(request.cursor, context.allocator)
+	}
 	if json.unmarshal(ctx.req.metadata, &request, .JSON) != nil {
 		return .INVALID_PAYLOAD
+	}
+
+	cursor := 0
+	if len(request.cursor) > 0 {
+		parsed_cursor, cursor_ok := strconv.parse_int(request.cursor, 10)
+		if !cursor_ok || parsed_cursor < 0 {
+			return .INVALID_REQUEST
+		}
+		cursor = parsed_cursor
 	}
 
 	path, path_err := Filesystem.resolve_existing_path(root_directory, request.path)
@@ -95,12 +115,61 @@ handle_list_request :: proc(
 		})
 	}
 
+	slice.sort_by_key(entries[:], list_entry_name)
+	if cursor > len(entries) {
+		return .INVALID_REQUEST
+	}
+
+	page_entries: [LIST_PAGE_ENTRY_LIMIT]ListEntryMetadata
+	page_entry_count := 0
+	next_cursor: Maybe(string) = nil
+	for index := cursor; index < len(entries); index += 1 {
+		if page_entry_count == len(page_entries) {
+			next_cursor = fmt.tprintf("%d", index)
+			break
+		}
+
+		candidate_cursor: Maybe(string) = nil
+		if index + 1 < len(entries) {
+			candidate_cursor = fmt.tprintf("%d", index + 1)
+		}
+		page_entries[page_entry_count] = entries[index]
+		candidate_response := ListResponseMetadata{
+			path = request.path,
+			entries = page_entries[:page_entry_count + 1],
+			next_cursor = candidate_cursor,
+		}
+		candidate_metadata, marshal_err := json.marshal(
+			candidate_response,
+			json.Marshal_Options{spec = .JSON},
+			context.allocator,
+		)
+		if marshal_err != nil {
+			return .STORAGE_ERROR
+		}
+		fits_response_buffer := len(candidate_metadata) <= LIST_RESPONSE_METADATA_LIMIT
+		delete(candidate_metadata, context.allocator)
+		if !fits_response_buffer {
+			if page_entry_count == 0 {
+				return .RESSOURCE_LIMIT_EXCEEDED
+			}
+			next_cursor = fmt.tprintf("%d", index)
+			break
+		}
+		page_entry_count += 1
+		next_cursor = candidate_cursor
+	}
+
 	response := ListResponseMetadata{
 		path = request.path,
-		entries = entries[:],
-		next_cursor = nil,
+		entries = page_entries[:page_entry_count],
+		next_cursor = next_cursor,
 	}
 	return set_response_metadata(ctx, .LIST_RESPONSE, response)
+}
+
+list_entry_name :: proc(entry: ListEntryMetadata) -> string {
+	return entry.name
 }
 
 handle_stat_request :: proc(

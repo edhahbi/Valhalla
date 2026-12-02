@@ -5,6 +5,7 @@ import "../Protocol"
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:nbio"
 import "core:net"
 import "core:os"
@@ -17,6 +18,20 @@ DEFAULT_PORT :: 9050
 List_Request_Metadata :: struct {
 	path: string,
 	include_hidden: bool,
+	cursor: string,
+}
+
+List_Response_Entry :: struct {
+	name: string,
+	kind: string,
+	size: i64,
+	modified_unix_ms: i64,
+}
+
+List_Response_Metadata :: struct {
+	path: string,
+	entries: []List_Response_Entry,
+	next_cursor: Maybe(string),
 }
 
 Path_Request_Metadata :: struct {
@@ -240,7 +255,9 @@ client_menu :: proc(client: ^Network.ValhallaClient) {
 		fmt.println("4. Create directory")
 		fmt.println("5. Delete file or empty directory")
 		fmt.println("6. Rename path")
-		fmt.println("7. Disconnect")
+		fmt.println("7. Download file")
+		fmt.println("8. Upload file")
+		fmt.println("9. Disconnect")
 		fmt.print("Select an option: ")
 
 		choice, ok := read_line()
@@ -257,14 +274,7 @@ client_menu :: proc(client: ^Network.ValhallaClient) {
 		case "2":
 			path, path_ok := prompt_path("Directory path (blank for root)")
 			if path_ok {
-				response, request_ok := send_metadata_request(
-					client,
-					.LIST_REQUEST,
-					List_Request_Metadata{path = path, include_hidden = false},
-				)
-				if request_ok {
-					show_response(client, &response)
-				}
+				list_directory_incrementally(client, path)
 				free_line(path)
 			}
 		case "3":
@@ -337,13 +347,121 @@ client_menu :: proc(client: ^Network.ValhallaClient) {
 				free_line(source_path)
 			}
 		case "7":
+			remote_path, remote_ok := prompt_path("Remote file path")
+			if remote_ok {
+				local_path, local_ok := prompt_path("Local destination path")
+				if local_ok {
+					transfer_err := Network.client_download_file(client, remote_path, local_path)
+					if Network.client_error_occurred(transfer_err) {
+						fmt.println("Download failed: ", transfer_err)
+					} else {
+						fmt.println("Downloaded ", remote_path, " to ", local_path)
+					}
+					free_line(local_path)
+				}
+				free_line(remote_path)
+			}
+		case "8":
+			local_path, local_ok := prompt_path("Local file path to upload")
+			if local_ok {
+				remote_path, remote_ok := prompt_path("Remote destination path")
+				if remote_ok {
+					transfer_err := Network.client_upload_file(client, remote_path, local_path)
+					if Network.client_error_occurred(transfer_err) {
+						fmt.println("Upload failed: ", transfer_err)
+					} else {
+						fmt.println("Uploaded ", local_path, " to ", remote_path)
+					}
+					free_line(remote_path)
+				}
+				free_line(local_path)
+			}
+		case "9":
 			fmt.println("Disconnected.")
 			free_line(choice)
 			return
 		case:
-			fmt.println("Choose an option from 1 to 7.")
+			fmt.println("Choose an option from 1 to 9.")
 		}
 		free_line(choice)
+	}
+}
+
+list_directory_incrementally :: proc(client: ^Network.ValhallaClient, path: string) {
+	cursor_buffer: [32]u8
+	cursor := ""
+	cursor_offset := 0
+	total_entries := 0
+	for {
+		response, request_ok := send_metadata_request(
+			client,
+			.LIST_REQUEST,
+			List_Request_Metadata{
+				path = path,
+				include_hidden = false,
+				cursor = cursor,
+			},
+		)
+		if !request_ok {
+			return
+		}
+		if response.header.type != .LIST_RESPONSE {
+			show_response(client, &response)
+			return
+		}
+
+		arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&arena)
+		page: List_Response_Metadata
+		unmarshal_err := json.unmarshal(
+			response.metadata,
+			&page,
+			.JSON,
+			mem.dynamic_arena_allocator(&arena),
+		)
+		if unmarshal_err != nil {
+			fmt.println("Could not parse LIST_RESPONSE: ", unmarshal_err)
+			mem.dynamic_arena_destroy(&arena)
+			Network.destroy_client_message(client, &response)
+			return
+		}
+
+		for entry in page.entries {
+			fmt.printfln(
+				"%s\t%s\t%d bytes\tmodified %d",
+				entry.name,
+				entry.kind,
+				entry.size,
+				entry.modified_unix_ms,
+			)
+		}
+		total_entries += len(page.entries)
+
+		has_next_page := false
+		next_cursor_length := 0
+		switch next_cursor in page.next_cursor {
+		case string:
+			parsed_cursor, parsed_ok := strconv.parse_int(next_cursor, 10)
+			if !parsed_ok || parsed_cursor <= cursor_offset || len(next_cursor) >= len(cursor_buffer) {
+				fmt.println("Server returned an invalid listing cursor.")
+				mem.dynamic_arena_destroy(&arena)
+				Network.destroy_client_message(client, &response)
+				return
+			}
+			next_cursor_length = len(next_cursor)
+			cursor_offset = parsed_cursor
+			copy(cursor_buffer[:next_cursor_length], transmute([]u8)next_cursor)
+			has_next_page = true
+		case:
+		}
+
+		mem.dynamic_arena_destroy(&arena)
+		Network.destroy_client_message(client, &response)
+		if !has_next_page {
+			fmt.printfln("Listed %d entries.", total_entries)
+			return
+		}
+		cursor = string(cursor_buffer[:next_cursor_length])
 	}
 }
 

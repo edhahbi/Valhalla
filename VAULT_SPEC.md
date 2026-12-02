@@ -344,6 +344,15 @@ Metadata:
 
 Payload: empty.
 
+`cursor` may be omitted or empty on the first request. For subsequent requests, send the
+`next_cursor` string from the previous response. The cursor is a decimal
+zero-based offset into the directory entries sorted by name; keep `path` and
+`include_hidden` unchanged while following a cursor. A response returns at
+most the entries that fit in one server message, and sets `next_cursor` to the
+first entry not included, or `null` when the listing is complete. Directory
+changes while paging may change the result set; clients should restart the
+listing if a consistent view is required.
+
 #### `LIST_RESPONSE`
 
 Metadata:
@@ -363,8 +372,6 @@ Metadata:
 ```
 
 Payload: empty.
-
-For the first version, listing may return one response. If pagination is later needed, define cursor semantics explicitly rather than silently truncating results.
 
 #### `STAT_REQUEST`
 

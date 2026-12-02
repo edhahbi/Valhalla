@@ -11,6 +11,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
+import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -97,6 +98,87 @@ test_list_request_returns_visible_entries_and_metadata :: proc(t: ^testing.T) {
 		testing.expect_value(t, response.entries[0].size, i64(5))
 		testing.expect(t, response.next_cursor == nil)
 	}
+}
+
+@(test)
+test_list_request_paginates_within_server_response_buffer :: proc(t: ^testing.T) {
+	root := create_test_root(t)
+	if len(root) == 0 {
+		return
+	}
+	defer os.remove_all(root)
+	defer delete(root, context.allocator)
+
+	for index in 0..<120 {
+		name := fmt.tprintf("entry-%03d.txt", index)
+		file_path := join_test_path(t, root, name)
+		testing.expect(t, os.write_entire_file_from_string(file_path, "x") == nil)
+		delete(file_path, context.allocator)
+	}
+
+	cursor := ""
+	total_entries := 0
+	page_count := 0
+	for {
+		request_metadata := fmt.tprintf(
+			`{{"path":"","include_hidden":false,"cursor":"%s"}}`,
+			cursor,
+		)
+		ctx: Protocol.ValhallaMessageContext
+		ctx.req.metadata = transmute([]u8)request_metadata
+		err := Handler.handle_list_request(&ctx, root)
+		testing.expect(t, err == nil)
+		if err != nil {
+			if len(ctx.resp.metadata) > 0 {
+				delete(ctx.resp.metadata, context.allocator)
+			}
+			return
+		}
+		testing.expect(
+			t,
+			len(ctx.resp.metadata) <= int(Memory.BUFFER_SIZE) - Protocol.VALHALLA_HEADER_SIZE,
+		)
+
+		response: Handler.ListResponseMetadata
+		arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&arena)
+		unmarshal_err := json.unmarshal(
+			ctx.resp.metadata,
+			&response,
+			.JSON,
+			mem.dynamic_arena_allocator(&arena),
+		)
+		testing.expect(t, unmarshal_err == nil)
+		if unmarshal_err != nil {
+			mem.dynamic_arena_destroy(&arena)
+			delete(ctx.resp.metadata, context.allocator)
+			return
+		}
+
+		total_entries += len(response.entries)
+		next_cursor_index := -1
+		switch next_cursor in response.next_cursor {
+		case string:
+			parsed_cursor, parsed_ok := strconv.parse_int(next_cursor, 10)
+			testing.expect(t, parsed_ok)
+			if parsed_ok {
+				next_cursor_index = parsed_cursor
+			}
+		case:
+		}
+		mem.dynamic_arena_destroy(&arena)
+		delete(ctx.resp.metadata, context.allocator)
+		ctx.resp.metadata = nil
+		page_count += 1
+
+		if next_cursor_index < 0 {
+			break
+		}
+		cursor = fmt.tprintf("%d", next_cursor_index)
+	}
+
+	testing.expect_value(t, total_entries, 120)
+	testing.expect(t, page_count > 1)
 }
 
 @(test)
