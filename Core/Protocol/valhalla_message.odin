@@ -49,4 +49,5 @@ ValhallaMessage :: ValhallaFrame
 ValhallaMessageContext :: struct {
 	req: ValhallaMessage,
 	resp: ValhallaMessage,
+	response_metadata_owned: bool,
 }

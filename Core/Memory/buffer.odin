@@ -6,6 +6,7 @@ Buffer :: struct {
     write_position : u32,
 }
 
+
 buffer_create :: proc(size: u32) -> Buffer{
     data,err := make([]u8,size)
     return Buffer{

@@ -1,8 +1,10 @@
 package Network
 
 import "core:nbio"
+import "core:container/xar"
 import "../Memory"
 import "../Parser"
+import "../Transfer"
 
 ConnectionState :: enum {
     Active,
@@ -11,51 +13,41 @@ ConnectionState :: enum {
 }
 
 ValhallaConnection :: struct {
-    socket : nbio.TCP_Socket,
-    op_counter : u16,
-    request_buffer : Memory.Buffer,
-    response_buffer : Memory.Buffer,
-    parser : Parser.ValhallaParser,
-    state : ConnectionState,
-
+	socket: nbio.TCP_Socket,
+	op_counter: u16,
+	request_buffer: Memory.Buffer,
+	response_buffer: Memory.Buffer,
+	parser: Parser.ValhallaParser,
+	transfer: Transfer.State,
+	state: ConnectionState,
+	index: int,
+	operation: ^nbio.Operation,
 }
 
-create_connection :: proc(socket : nbio.TCP_Socket, buffer_pool : ^Memory.BufferPool) -> (ValhallaConnection, Memory.BufferPoolError) {
-    request_buffer, err := Memory.buffer_pool_acquire(buffer_pool)
-
-    if err != nil{ 
-        return {},err
-    }
-
-    response_buffer, response_err := Memory.buffer_pool_acquire(buffer_pool)
-    if response_err != nil {
-        Memory.buffer_pool_release(buffer_pool, request_buffer.id)
-        return {}, response_err
-    }
-
-    parser := Parser.create_vault_parser(&request_buffer)
-
-    return ValhallaConnection{
-        socket,
-        0,
-        request_buffer,
-        response_buffer,
-        parser,
-        .Active,
-    }, nil
+destroy_connection :: proc(conn: ^ValhallaConnection, server: ^ValhallaServer) {
+	if conn.operation != nil {
+		nbio.remove(conn.operation)
+		conn.operation = nil
+	}
+	conn.op_counter = 0
+	Transfer.cleanup(&conn.transfer, true)
+	nbio.close(conn.socket)
+	Memory.buffer_pool_release(&server.buffer_pool, conn.request_buffer.id)
+	Memory.buffer_pool_release(&server.buffer_pool, conn.response_buffer.id)
+	Parser.parser_destroy(&conn.parser)
+	conn.state = .Closed
 }
 
-destroy_connection :: proc(
-    conn : ^ValhallaConnection,
-    server : ^ValhallaServer){
-    
-    nbio.close(conn.socket)
-    Memory.buffer_pool_release(&server.buffer_pool, conn.request_buffer.id)
-    Memory.buffer_pool_release(&server.buffer_pool, conn.response_buffer.id)
-    Parser.parser_destroy(&conn.parser)
-    conn.state = .Closed
-}
-
-close_connection :: proc(conn : ^ValhallaConnection){
-    conn.state = .Closing
+close_connection :: proc(conn: ^ValhallaConnection, server: ^ValhallaServer) {
+	if conn.state == .Closed {
+		return
+	}
+	conn.state = .Closing
+	if conn.op_counter == 0 {
+		index := conn.index
+		destroy_connection(conn, server)
+		if index >= 0 {
+			xar.freelist_release(&server.connections, index)
+		}
+	}
 }

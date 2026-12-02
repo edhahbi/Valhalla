@@ -1,58 +1,122 @@
 package Network
 
-import "core:mem"
-import "core:log"
-import "core:nbio"
 import "core:container/xar"
+import "core:log"
+import "core:mem"
+import "core:nbio"
+import "core:os"
 
 import "../Memory"
 
+ValhallaServerError :: struct {
+	invalid_port: bool,
+	invalid_root: bool,
+	event_loop_error: nbio.General_Error,
+	network_error: nbio.Network_Error,
+}
+
 ValhallaServer :: struct {
-    listner : nbio.TCP_Socket,
-    connections : xar.Freelist_Array(ValhallaConnection, 64),
-    buffer_pool : Memory.BufferPool
+	listener: nbio.TCP_Socket,
+	root_directory: string,
+	allocator: mem.Allocator,
+	connections: xar.Freelist_Array(ValhallaConnection, 6),
+	buffer_pool: Memory.BufferPool,
+	accept_operation: ^nbio.Operation,
+	loop_acquired: bool,
+	started: bool,
 }
 
-create_server :: proc (ip_addr: nbio.IP4_Address = nbio.IP4_Loopback, port: int, allocator :mem.Allocator = context.allocator) -> (ValhallaServer,nbio.Network_Error) {
-    server : ValhallaServer
-    
-    // creating the listeing endpoint
-    endpoint := nbio.Endpoint{address = ip_addr, port= 8080}
-    listner, err := nbio.listen_tcp(endpoint)
+create_server :: proc(
+	ip_addr: nbio.IP4_Address = nbio.IP4_Loopback,
+	port: int,
+	root_directory: string,
+	allocator: mem.Allocator = context.allocator,
+) -> (server: ValhallaServer, err: ValhallaServerError) {
+	if port < 0 || port > 65535 {
+		return {}, ValhallaServerError{invalid_port = true}
+	}
 
-    if err != nil{
-        log.log(log.Level.Error, err)
-        return {},err
-    }
+	absolute_root, root_err := os.get_absolute_path(root_directory, allocator)
+	if root_err != nil {
+		return {}, ValhallaServerError{invalid_root = true}
+	}
+	root_info, root_stat_err := os.stat_do_not_follow_links(absolute_root, allocator)
+	if root_stat_err != nil {
+		delete(absolute_root, allocator)
+		return {}, ValhallaServerError{invalid_root = true}
+	}
+	root_is_directory := root_info.type == .Directory
+	os.file_info_delete(root_info, allocator)
+	if !root_is_directory {
+		delete(absolute_root, allocator)
+		return {}, ValhallaServerError{invalid_root = true}
+	}
 
-    log.log(log.Level.Info, "vault server listening on ", endpoint.address, ":",endpoint.port)
-    
-    server.listner = listner
+	loop_err := nbio.acquire_thread_event_loop()
+	if loop_err != nil {
+		delete(absolute_root, allocator)
+		return {}, ValhallaServerError{event_loop_error = loop_err}
+	}
 
-    // creating the buffer pool 
-    server.buffer_pool = Memory.buffer_pool_create()
-    return server, nil
+	endpoint := nbio.Endpoint{address = ip_addr, port = port}
+	listener, listen_err := nbio.listen_tcp(endpoint)
+	if listen_err != nil {
+		nbio.release_thread_event_loop()
+		delete(absolute_root, allocator)
+		return {}, ValhallaServerError{network_error = listen_err}
+	}
+
+	xar.freelist_init(&server.connections, allocator)
+	server.listener = listener
+	server.root_directory = absolute_root
+	server.allocator = allocator
+	server.buffer_pool = Memory.buffer_pool_create()
+	server.loop_acquired = true
+	log.log(log.Level.Info, "Vault server listening on ", endpoint.address, ":", endpoint.port)
+	return server, {}
 }
 
-
-listen_server :: proc(server : ^ValhallaServer) -> nbio.General_Error{
-    err := nbio.acquire_thread_event_loop()
-    defer nbio.release_thread_event_loop()
-
-    if err != nil{
-        return err
-    }
-
-    nbio.accept_poly(server.listner, server, on_accept)
-    return nil
+server_error_occurred :: proc(err: ValhallaServerError) -> bool {
+	return err.invalid_port || err.invalid_root || err.event_loop_error != nil || err.network_error != nil
 }
 
-destroy_server :: proc(server: ^ValhallaServer){
-    it := xar.iterator(&server.connections)
-    
-    for conn, idx in xar.iterate_by_ptr(&it){
-        destroy_connection(conn,server)
-    }    
+listen_server :: proc(server: ^ValhallaServer) -> nbio.General_Error {
+	if !server.loop_acquired || server.started {
+		return .Unsupported
+	}
 
-    Memory.buffer_pool_destroy(&server.buffer_pool)
+	server.started = true
+	server.accept_operation = nbio.accept_poly(server.listener, server, on_accept)
+	err := nbio.run()
+	server.started = false
+	return err
+}
+
+destroy_server :: proc(server: ^ValhallaServer) {
+	if !server.loop_acquired {
+		return
+	}
+
+	if server.accept_operation != nil {
+		nbio.remove(server.accept_operation)
+		server.accept_operation = nil
+	}
+
+	it := xar.iterator(&server.connections)
+	for conn, idx in xar.iterate_by_ptr(&it) {
+		if !xar.freelist_is_freed(&server.connections, idx) {
+			destroy_connection(conn, server)
+		}
+	}
+	xar.freelist_destroy(&server.connections)
+	Memory.buffer_pool_destroy(&server.buffer_pool)
+	delete(server.root_directory, server.allocator)
+	server.root_directory = ""
+
+	nbio.close(server.listener)
+	if err := nbio.run(); err != nil {
+		log.log(log.Level.Error, "couldn't finish closing the server listener: ", err)
+	}
+	nbio.release_thread_event_loop()
+	server.loop_acquired = false
 }
