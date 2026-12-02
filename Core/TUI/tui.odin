@@ -88,10 +88,38 @@ start_server :: proc() {
 		root_directory = root_default
 	}
 
+	fmt.print("Server bind IPv4 address [127.0.0.1]: ")
+	address_input, address_input_ok := read_line()
+	if !address_input_ok {
+		free_line(root_input)
+		if root_default_owned {
+			delete(root_default, context.allocator)
+		}
+		return
+	}
+	address_text := strings.trim_left_space(strings.trim_right_space(address_input))
+	bind_address := nbio.IP4_Loopback
+	if len(address_text) == 0 {
+		address_text = "127.0.0.1"
+	} else {
+		parsed_address, parsed_ok := net.parse_ip4_address(address_text)
+		if !parsed_ok {
+			fmt.println("Enter a valid IPv4 address.")
+			free_line(root_input)
+			free_line(address_input)
+			if root_default_owned {
+				delete(root_default, context.allocator)
+			}
+			return
+		}
+		bind_address = parsed_address
+	}
+
 	fmt.print("Server port [", DEFAULT_PORT, "]: ")
 	port_input, port_input_ok := read_line()
 	if !port_input_ok {
 		free_line(root_input)
+		free_line(address_input)
 		if root_default_owned {
 			delete(root_default, context.allocator)
 		}
@@ -103,6 +131,7 @@ start_server :: proc() {
 		if !parsed_ok || parsed_port < 1 || parsed_port > 65535 {
 			fmt.println("Port must be a number from 1 to 65535.")
 			free_line(root_input)
+			free_line(address_input)
 			free_line(port_input)
 			if root_default_owned {
 				delete(root_default, context.allocator)
@@ -112,7 +141,7 @@ start_server :: proc() {
 		port = parsed_port
 	}
 
-	server, server_err := Network.create_server(nbio.IP4_Loopback, port, root_directory)
+	server, server_err := Network.create_server(bind_address, port, root_directory)
 	free_line(root_input)
 	free_line(port_input)
 	if root_default_owned {
@@ -120,13 +149,19 @@ start_server :: proc() {
 	}
 	if Network.server_error_occurred(server_err) {
 		fmt.println("Could not start server: ", server_err)
+		free_line(address_input)
 		return
 	}
 	defer Network.destroy_server(&server)
 
-	fmt.println("Serving ", server.root_directory, " on 127.0.0.1:", port)
-	fmt.println("Loopback only; authentication is not enabled.")
+	fmt.printfln("Serving %s on %s:%d", server.root_directory, address_text, port)
+	if bind_address[0] == 127 {
+		fmt.println("Loopback only; authentication is not enabled.")
+	} else {
+		fmt.println("This address may be reachable to other hosts; authentication is not enabled.")
+	}
 	fmt.println("Press Ctrl+C to stop the server.")
+	free_line(address_input)
 	if listen_err := Network.listen_server(&server); listen_err != nil {
 		fmt.println("Server event loop failed: ", listen_err)
 	}
