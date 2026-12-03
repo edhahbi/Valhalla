@@ -1,4 +1,4 @@
-package Transfer
+package Handler
 
 import "core:encoding/json"
 import "core:fmt"
@@ -10,7 +10,6 @@ import "core:strings"
 import "core:time"
 
 import "../Filesystem"
-import "../Handler"
 import "../Memory"
 import "../Protocol"
 import "../Serializer"
@@ -105,13 +104,13 @@ handle_download_request :: proc(
 
 	path, path_err := Filesystem.resolve_existing_path(root_directory, request.path)
 	if path_err != .None {
-		return Handler.storage_error_to_protocol(path_err)
+		return storage_error_to_protocol(path_err)
 	}
 	defer delete(path, context.allocator)
 
 	info, stat_err := os.stat_do_not_follow_links(path, context.allocator)
 	if stat_err != nil {
-		return Handler.storage_error_to_protocol(Filesystem.error_from_os(stat_err))
+		return storage_error_to_protocol(Filesystem.error_from_os(stat_err))
 	}
 	is_regular_file := info.type == .Regular
 	size := info.size
@@ -122,7 +121,7 @@ handle_download_request :: proc(
 
 	file, open_err := os.open(path, {.Read})
 	if open_err != nil {
-		return Handler.storage_error_to_protocol(Filesystem.error_from_os(open_err))
+		return storage_error_to_protocol(Filesystem.error_from_os(open_err))
 	}
 
 	transfer_id, id_err := make_transfer_id(ctx.req.header.request_id)
@@ -140,7 +139,7 @@ handle_download_request :: proc(
 		last_message_type = .DOWNLOAD_ACCEPTED,
 	}
 
-	response_err := Handler.set_response_metadata(ctx, .DOWNLOAD_ACCEPTED, DownloadAcceptedMetadata{
+	response_err := set_response_metadata(ctx, .DOWNLOAD_ACCEPTED, DownloadAcceptedMetadata{
 		transfer_id = state.transfer_id,
 		path = request.path,
 		size = size,
@@ -173,7 +172,7 @@ handle_upload_request :: proc(
 
 	destination, path_err := Filesystem.resolve_new_path(root_directory, request.path)
 	if path_err != .None {
-		return Handler.storage_error_to_protocol(path_err)
+		return storage_error_to_protocol(path_err)
 	}
 	defer delete(destination, context.allocator)
 
@@ -220,7 +219,7 @@ handle_upload_request :: proc(
 		chunk_size = CHUNK_SIZE,
 		last_message_type = .UPLOAD_ACCEPTED,
 	}
-	response_err := Handler.set_response_metadata(ctx, .UPLOAD_ACCEPTED, UploadAcceptedMetadata{
+	response_err := set_response_metadata(ctx, .UPLOAD_ACCEPTED, UploadAcceptedMetadata{
 		transfer_id = state.transfer_id,
 		chunk_size = state.chunk_size,
 	})
@@ -278,7 +277,7 @@ handle_upload_complete :: proc(
 
 	destination, path_err := Filesystem.resolve_new_path(root_directory, state.path)
 	if path_err != .None {
-		return abort_upload(state, Handler.storage_error_to_protocol(path_err))
+		return abort_upload(state, storage_error_to_protocol(path_err))
 	}
 	defer delete(destination, context.allocator)
 	if destination != state.destination_path {
@@ -307,7 +306,7 @@ handle_upload_complete :: proc(
 	}
 	if fs_err := os.link(state.temporary_path, state.destination_path); fs_err != nil {
 		delete(response_metadata, context.allocator)
-		return abort_upload(state, Handler.storage_error_to_protocol(Filesystem.error_from_os(fs_err)))
+		return abort_upload(state, storage_error_to_protocol(Filesystem.error_from_os(fs_err)))
 	}
 	ctx.resp.header = Protocol.ValhallaHeader{
 		magic = Protocol.MAGIC,
@@ -333,7 +332,7 @@ prepare_next_download_response :: proc(state: ^State, response_buffer: ^Memory.B
 	payload: []u8
 	if state.offset < state.expected_size {
 		chunk_length := min(i64(state.chunk_size), state.expected_size - state.offset)
-		if Handler.set_response_metadata(&ctx, .DOWNLOAD_DATA, DownloadDataMetadata{
+		if set_response_metadata(&ctx, .DOWNLOAD_DATA, DownloadDataMetadata{
 			transfer_id = state.transfer_id,
 			offset = state.offset,
 			length = chunk_length,
@@ -352,7 +351,7 @@ prepare_next_download_response :: proc(state: ^State, response_buffer: ^Memory.B
 		state.last_message_type = .DOWNLOAD_DATA
 		state.offset += chunk_length
 	} else {
-		if Handler.set_response_metadata(&ctx, .DOWNLOAD_COMPLETE, DownloadCompleteMetadata{
+		if set_response_metadata(&ctx, .DOWNLOAD_COMPLETE, DownloadCompleteMetadata{
 			transfer_id = state.transfer_id,
 			size = state.expected_size,
 		}) != nil {

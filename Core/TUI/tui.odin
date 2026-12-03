@@ -2,6 +2,7 @@ package TUI
 
 import "../Network"
 import "../Protocol"
+import "../Security"
 
 import "core:encoding/json"
 import "core:fmt"
@@ -156,9 +157,58 @@ start_server :: proc() {
 		port = parsed_port
 	}
 
-	server, server_err := Network.create_server(bind_address, port, root_directory)
+	fmt.print("TLS certificate chain PEM path: ")
+	certificate_input, certificate_ok := read_line()
+	if !certificate_ok {
+		free_line(root_input)
+		free_line(address_input)
+		free_line(port_input)
+		if root_default_owned {
+			delete(root_default, context.allocator)
+		}
+		return
+	}
+	certificate_path := strings.trim_left_space(strings.trim_right_space(certificate_input))
+
+	fmt.print("TLS private key PEM path: ")
+	private_key_input, private_key_ok := read_line()
+	if !private_key_ok {
+		free_line(root_input)
+		free_line(address_input)
+		free_line(port_input)
+		free_line(certificate_input)
+		if root_default_owned {
+			delete(root_default, context.allocator)
+		}
+		return
+	}
+	private_key_path := strings.trim_left_space(strings.trim_right_space(private_key_input))
+	if len(certificate_path) == 0 || len(private_key_path) == 0 {
+		fmt.println("TLS certificate and private key paths are required.")
+		free_line(root_input)
+		free_line(address_input)
+		free_line(port_input)
+		free_line(certificate_input)
+		free_line(private_key_input)
+		if root_default_owned {
+			delete(root_default, context.allocator)
+		}
+		return
+	}
+
+	server, server_err := Network.create_server(
+		bind_address,
+		port,
+		root_directory,
+		Security.TLS_Server_Config{
+			certificate_path = certificate_path,
+			private_key_path = private_key_path,
+		},
+	)
 	free_line(root_input)
 	free_line(port_input)
+	free_line(certificate_input)
+	free_line(private_key_input)
 	if root_default_owned {
 		delete(root_default, context.allocator)
 	}
@@ -216,14 +266,40 @@ connect_client :: proc() {
 		}
 		port = parsed_port
 	}
-	client, connect_err := Network.create_client(net.Endpoint{
+	fmt.print("TLS certificate hostname: ")
+	server_name_input, server_name_ok := read_line()
+	if !server_name_ok {
+		free_line(address_input)
+		free_line(port_input)
+		return
+	}
+	server_name := strings.trim_left_space(strings.trim_right_space(server_name_input))
+	if len(server_name) == 0 {
+		fmt.println("A certificate hostname is required.")
+		free_line(address_input)
+		free_line(port_input)
+		free_line(server_name_input)
+		return
+	}
+	fmt.print("Trusted CA PEM path [system trust store]: ")
+	ca_path_input, ca_path_ok := read_line()
+	if !ca_path_ok {
+		free_line(address_input)
+		free_line(port_input)
+		free_line(server_name_input)
+		return
+	}
+	ca_path := strings.trim_left_space(strings.trim_right_space(ca_path_input))
+	client, connect_err := Network.create_tls_client(net.Endpoint{
 		address = address,
 		port = port,
-	})
+	}, server_name, ca_path)
 	if Network.client_error_occurred(connect_err) {
 		fmt.println("Could not connect: ", connect_err)
 		free_line(address_input)
 		free_line(port_input)
+		free_line(server_name_input)
+		free_line(ca_path_input)
 		return
 	}
 	defer Network.destroy_client(&client)
@@ -231,6 +307,8 @@ connect_client :: proc() {
 	fmt.println("Connected to ", address_text, ":", port)
 	free_line(address_input)
 	free_line(port_input)
+	free_line(server_name_input)
+	free_line(ca_path_input)
 	response, request_ok := send_metadata_request(&client, .PING, Ping_Request_Metadata{})
 	if !request_ok {
 		return

@@ -7,12 +7,14 @@ import "core:nbio"
 import "core:os"
 
 import "../Memory"
+import "../Security"
 
 ValhallaServerError :: struct {
 	invalid_port: bool,
 	invalid_root: bool,
 	event_loop_error: nbio.General_Error,
 	network_error: nbio.Network_Error,
+	tls_error: Security.TLS_Error,
 }
 
 ValhallaServer :: struct {
@@ -21,6 +23,7 @@ ValhallaServer :: struct {
 	allocator: mem.Allocator,
 	connections: xar.Freelist_Array(ValhallaConnection, 6),
 	buffer_pool: Memory.BufferPool,
+	tls_context: Security.TLS_Server_Context,
 	accept_operation: ^nbio.Operation,
 	loop_acquired: bool,
 	started: bool,
@@ -30,6 +33,7 @@ create_server :: proc(
 	ip_addr: nbio.IP4_Address = nbio.IP4_Loopback,
 	port: int,
 	root_directory: string,
+	tls_config: Security.TLS_Server_Config,
 	allocator: mem.Allocator = context.allocator,
 ) -> (server: ValhallaServer, err: ValhallaServerError) {
 	if port < 0 || port > 65535 {
@@ -52,8 +56,15 @@ create_server :: proc(
 		return {}, ValhallaServerError{invalid_root = true}
 	}
 
+	tls_context, tls_err := Security.create_tls_server_context(tls_config)
+	if tls_err != .None {
+		delete(absolute_root, allocator)
+		return {}, ValhallaServerError{tls_error = tls_err}
+	}
+
 	loop_err := nbio.acquire_thread_event_loop()
 	if loop_err != nil {
+		Security.destroy_tls_server_context(&tls_context)
 		delete(absolute_root, allocator)
 		return {}, ValhallaServerError{event_loop_error = loop_err}
 	}
@@ -62,6 +73,7 @@ create_server :: proc(
 	listener, listen_err := nbio.listen_tcp(endpoint)
 	if listen_err != nil {
 		nbio.release_thread_event_loop()
+		Security.destroy_tls_server_context(&tls_context)
 		delete(absolute_root, allocator)
 		return {}, ValhallaServerError{network_error = listen_err}
 	}
@@ -71,13 +83,15 @@ create_server :: proc(
 	server.root_directory = absolute_root
 	server.allocator = allocator
 	server.buffer_pool = Memory.buffer_pool_create()
+	server.tls_context = tls_context
 	server.loop_acquired = true
 	log.log(log.Level.Info, "Vault server listening on ", endpoint.address, ":", endpoint.port)
 	return server, {}
 }
 
 server_error_occurred :: proc(err: ValhallaServerError) -> bool {
-	return err.invalid_port || err.invalid_root || err.event_loop_error != nil || err.network_error != nil
+	return err.invalid_port || err.invalid_root || err.event_loop_error != nil ||
+	       err.network_error != nil || err.tls_error != .None
 }
 
 listen_server :: proc(server: ^ValhallaServer) -> nbio.General_Error {
@@ -110,6 +124,7 @@ destroy_server :: proc(server: ^ValhallaServer) {
 	}
 	xar.freelist_destroy(&server.connections)
 	Memory.buffer_pool_destroy(&server.buffer_pool)
+	Security.destroy_tls_server_context(&server.tls_context)
 	delete(server.root_directory, server.allocator)
 	server.root_directory = ""
 

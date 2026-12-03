@@ -12,6 +12,28 @@
             "problemMatcher": []
         },
         {
+            "label": "odin: compile tls shim",
+            "type": "process",
+            "command": "cc",
+            "args": [
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fPIC",
+                "-c",
+                "${workspaceFolder}/Core/Security/tls_shim.c",
+                "-o",
+                "${workspaceFolder}/build/tls_shim.o"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "dependsOn": "odin: create build directory",
+            "problemMatcher": []
+        },
+        {
             "label": "odin: build debug",
             "type": "process",
             "command": "odin",
@@ -24,7 +46,7 @@
             "options": {
                 "cwd": "${workspaceFolder}"
             },
-            "dependsOn": "odin: create build directory",
+            "dependsOn": "odin: compile tls shim",
             "group": {
                 "kind": "build",
                 "isDefault": true
@@ -46,7 +68,7 @@
             "options": {
                 "cwd": "${workspaceFolder}"
             },
-            "dependsOn": "odin: create build directory",
+            "dependsOn": "odin: compile tls shim",
             "problemMatcher": []
         }
     ]

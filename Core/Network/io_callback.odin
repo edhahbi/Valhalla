@@ -7,7 +7,8 @@ import "core:nbio"
 import "../Dispatcher"
 import "../Memory"
 import "../Parser"
-import "../Transfer"
+import "../Handler"
+import "../Security"
 
 CallbackCtx :: struct {
 	server: ^ValhallaServer,
@@ -52,12 +53,26 @@ on_accept :: proc(op: ^nbio.Operation, server: ^ValhallaServer) {
 		return
 	}
 
+	tls_session, tls_err := Security.create_tls_server_session(&server.tls_context)
+	if tls_err != .None {
+		Memory.buffer_pool_release(&server.buffer_pool, request_buffer.id)
+		Memory.buffer_pool_release(&server.buffer_pool, response_buffer.id)
+		log.log(.Error, "couldn't create a TLS session: ", tls_err)
+		nbio.close(op.accept.client)
+		return
+	}
+
+	tls_input_buffer := Memory.buffer_create(16 * 1024)
+	tls_output_buffer := Memory.buffer_create(16 * 1024)
 	connection, index, err := xar.freelist_push_with_index(
 		&server.connections,
 		ValhallaConnection{
 			socket = op.accept.client,
 			request_buffer = request_buffer,
 			response_buffer = response_buffer,
+			tls = tls_session,
+			tls_input_buffer = tls_input_buffer,
+			tls_output_buffer = tls_output_buffer,
 			state = .Active,
 			index = -1,
 		},
@@ -65,6 +80,9 @@ on_accept :: proc(op: ^nbio.Operation, server: ^ValhallaServer) {
 	if err != nil {
 		Memory.buffer_pool_release(&server.buffer_pool, request_buffer.id)
 		Memory.buffer_pool_release(&server.buffer_pool, response_buffer.id)
+		Security.destroy_tls_session(&tls_session)
+		delete(tls_input_buffer.data)
+		delete(tls_output_buffer.data)
 		nbio.close(op.accept.client)
 		return
 	}
@@ -146,12 +164,20 @@ on_recv :: proc(op: ^nbio.Operation, ctx: CallbackCtx) {
 		return
 	}
 
-	if !append_received_bytes(&ctx.connection.request_buffer, op.recv.received) {
-		log.log(.Error, "receive operation exceeded the available request buffer")
+	if op.recv.received > len(ctx.connection.tls_input_buffer.data) ||
+	   !Security.tls_feed_ciphertext(
+			&ctx.connection.tls,
+			ctx.connection.tls_input_buffer.data[:op.recv.received],
+		) {
+		log.log(.Error, "couldn't feed received bytes into the TLS session")
 		close_connection(ctx.connection, ctx.server)
 		return
 	}
-	process_input(ctx.connection, ctx.server)
+	if !ctx.connection.tls.handshaked {
+		continue_tls_handshake(ctx.connection, ctx.server)
+	} else {
+		read_tls_plaintext(ctx.connection, ctx.server)
+	}
 }
 
 on_send :: proc(op: ^nbio.Operation, ctx: CallbackCtx) {
@@ -169,34 +195,106 @@ on_send :: proc(op: ^nbio.Operation, ctx: CallbackCtx) {
 		return
 	}
 
-	complete, ok := advance_sent_bytes(&ctx.connection.response_buffer, op.send.sent)
+	complete, ok := advance_sent_bytes(&ctx.connection.tls_output_buffer, op.send.sent)
 	if !ok {
 		log.log(.Error, "send operation made no valid forward progress")
 		close_connection(ctx.connection, ctx.server)
 		return
 	}
 	if !complete {
-		submit_send(ctx.connection, ctx.server)
+		submit_tls_send_buffer(ctx.connection, ctx.server)
 		return
 	}
 
-	Memory.buffer_reset(&ctx.connection.response_buffer)
-	if ctx.connection.transfer.kind == .Download {
-		if ctx.connection.transfer.last_message_type == .DOWNLOAD_COMPLETE {
-			Transfer.cleanup(&ctx.connection.transfer, false)
-			resume_after_request(ctx.connection, ctx.server)
-			return
-		}
-		if !Transfer.prepare_next_download_response(
-			&ctx.connection.transfer,
-			&ctx.connection.response_buffer,
-		) {
-			log.log(.Error, "couldn't prepare the next download response")
-			close_connection(ctx.connection, ctx.server)
-			return
-		}
-		submit_send(ctx.connection, ctx.server)
+	Memory.buffer_reset(&ctx.connection.tls_output_buffer)
+	if Security.tls_pending_ciphertext(&ctx.connection.tls) > 0 {
+		submit_tls_output(ctx.connection, ctx.server)
 		return
 	}
-	resume_after_request(ctx.connection, ctx.server)
+
+	switch ctx.connection.tls_send_action {
+	case .Handshake:
+		continue_tls_handshake(ctx.connection, ctx.server)
+	case .Read_Continue:
+		read_tls_plaintext(ctx.connection, ctx.server)
+	case .Protocol_Write_Continue:
+		continue_tls_response(ctx.connection, ctx.server)
+	case .Protocol_Response:
+		finish_protocol_response(ctx.connection, ctx.server)
+	case .None:
+		log.log(.Error, "TLS output completed without a pending operation")
+		close_connection(ctx.connection, ctx.server)
+	}
+}
+
+continue_tls_handshake :: proc(connection: ^ValhallaConnection, server: ^ValhallaServer) {
+	step := Security.tls_handshake(&connection.tls)
+	if Security.tls_pending_ciphertext(&connection.tls) > 0 {
+		connection.tls_send_action = .Handshake
+		submit_tls_output(connection, server)
+		return
+	}
+	#partial switch step {
+	case .Complete:
+		read_tls_plaintext(connection, server)
+	case .Need_Input:
+		submit_recv(connection, server)
+	case:
+		log.log(.Error, "TLS handshake failed: ", step)
+		close_connection(connection, server)
+	}
+}
+
+read_tls_plaintext :: proc(connection: ^ValhallaConnection, server: ^ValhallaServer) {
+	buffer := &connection.request_buffer
+	for buffer.write_position < u32(len(buffer.data)) {
+		destination := buffer.data[buffer.write_position:]
+		read, step := Security.tls_read_plaintext(&connection.tls, destination)
+		if read > 0 {
+			buffer.write_position += u32(read)
+			continue
+		}
+		#partial switch step {
+		case .Need_Input:
+			process_input(connection, server)
+			return
+		case .Need_Output:
+			if Security.tls_pending_ciphertext(&connection.tls) > 0 {
+				connection.tls_send_action = .Read_Continue
+				submit_tls_output(connection, server)
+				return
+			}
+		case .Closed:
+			close_connection(connection, server)
+			return
+		case:
+		}
+		log.log(.Error, "TLS failed while reading application data: ", step)
+		close_connection(connection, server)
+		return
+	}
+	process_input(connection, server)
+}
+
+finish_protocol_response :: proc(connection: ^ValhallaConnection, server: ^ValhallaServer) {
+	connection.tls_send_action = .None
+	Memory.buffer_reset(&connection.response_buffer)
+	if connection.transfer.kind == .Download {
+		if connection.transfer.last_message_type == .DOWNLOAD_COMPLETE {
+			Handler.cleanup(&connection.transfer, false)
+			resume_after_request(connection, server)
+			return
+		}
+		if !Handler.prepare_next_download_response(
+			&connection.transfer,
+			&connection.response_buffer,
+		) {
+			log.log(.Error, "couldn't prepare the next download response")
+			close_connection(connection, server)
+			return
+		}
+		submit_send(connection, server)
+		return
+	}
+	resume_after_request(connection, server)
 }

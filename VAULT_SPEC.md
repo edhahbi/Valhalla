@@ -821,6 +821,10 @@ Avoid building a single temporary frame buffer solely to make sending easier. A 
 
 - Never log passwords, credentials, session secrets, or raw authentication metadata.
 - Authentication must be protected by TLS before the protocol is used outside a trusted local development environment. Do not invent a custom encryption scheme.
+- The current network transport uses OpenSSL TLS with a TLS 1.2 minimum. Server startup requires a certificate chain and matching private key; clients verify both the certificate chain and the configured DNS name or IP address.
+- Clients use the operating system trust store by default. A PEM CA file may be provided to trust a private or development CA. Do not disable certificate verification.
+- TLS protects transport confidentiality and integrity, but does not authenticate Valhalla users or authorize filesystem operations.
+- OpenSSL development/runtime libraries and a C compiler are required. Compile `Core/Security/tls_shim.c` to `build/tls_shim.o` before building with Odin; the VS Code build tasks do this automatically. The current integration has no TLS handshake deadline; add handshake and idle timeouts before exposing the server to untrusted networks.
 - Validate all lengths before allocation.
 - Validate message types and message-specific metadata.
 - Apply authentication and authorization to every protected operation.
@@ -831,7 +835,7 @@ Avoid building a single temporary frame buffer solely to make sending easier. A 
 - Treat peer-provided error text and metadata as untrusted input.
 - Avoid leaking internal paths, stack traces, or secrets to clients.
 
-If TLS is not implemented in the first milestone, clearly mark the server as development-only and do not imply that credentials are safe on an unencrypted network.
+TLS behavior and platform support must be tested on every supported target before release.
 
 ---
 
@@ -993,12 +997,11 @@ Build in this order. Do not start with the complete file server before the proto
 **Done when:** async behavior passes lifetime, partial-I/O, and teardown tests.
 
 ### Milestone 8 — Hardening
-- Add TLS before non-local deployment.
 - Add resource limits, timeouts, and robust error handling.
 - Run malformed-input and multi-client tests.
 - Document operational configuration.
 
-**Done when:** the server handles hostile or unreliable clients without memory-safety bugs, unbounded resource use, or process crashes.
+**Done when:** the server handles hostile or unreliable clients without memory-safety bugs, unbounded resource use, or process crashes. TLS is required for all network connections.
 
 ---
 

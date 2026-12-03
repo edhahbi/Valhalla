@@ -7,6 +7,7 @@ import "../Memory"
 import "../Parser"
 import "../Protocol"
 import "../Serializer"
+import "../Security"
 
 ValhallaClientErrorCode :: enum {
 	None,
@@ -22,16 +23,19 @@ ValhallaClientErrorCode :: enum {
 	InvalidMetadata,
 	TruncatedFrame,
 	FileFailed,
+	TLSFailure,
 }
 
 ValhallaClientError :: struct {
 	code: ValhallaClientErrorCode,
 	network_error: net.Network_Error,
 	header_error: Protocol.ValhallaHeaderError,
+	tls_error: Security.TLS_Error,
 }
 
 ValhallaClient :: struct {
 	socket: net.TCP_Socket,
+	tls: Security.TLS_Client_Session,
 	allocator: mem.Allocator,
 	receive_buffer: Memory.Buffer,
 	next_request_id: u64,
@@ -68,6 +72,58 @@ create_client :: proc(
 		socket = socket,
 		allocator = allocator,
 		receive_buffer = Memory.Buffer{data = receive_buffer_data},
+		connected = true,
+	}
+	return client, {}
+}
+
+create_tls_client :: proc(
+	endpoint: net.Endpoint,
+	server_name: string,
+	trusted_ca_path: string = "",
+	allocator: mem.Allocator = context.allocator,
+) -> (client: ValhallaClient, err: ValhallaClientError) {
+	if endpoint.port < 0 || endpoint.port > 65535 || len(server_name) == 0 {
+		return {}, ValhallaClientError{code = .InvalidEndpoint}
+	}
+
+	receive_buffer_data, allocation_err := make(
+		[]u8,
+		int(Memory.BUFFER_SIZE),
+		allocator,
+	)
+	if allocation_err != nil {
+		return {}, ValhallaClientError{code = .AllocationFailed}
+	}
+
+	socket, dial_err := net.dial_tcp_from_endpoint(endpoint)
+	if dial_err != nil {
+		delete(receive_buffer_data, allocator)
+		return {}, ValhallaClientError{
+			code = .ConnectionFailed,
+			network_error = dial_err,
+		}
+	}
+
+	tls_session, tls_err := Security.create_tls_client_session(
+		socket,
+		server_name,
+		trusted_ca_path,
+	)
+	if tls_err != .None {
+		net.close(socket)
+		delete(receive_buffer_data, allocator)
+		return {}, ValhallaClientError{
+			code = .TLSFailure,
+			tls_error = tls_err,
+		}
+	}
+
+	client = ValhallaClient{
+		allocator = allocator,
+		receive_buffer = Memory.Buffer{data = receive_buffer_data},
+		socket = socket,
+		tls = tls_session,
 		connected = true,
 	}
 	return client, {}
@@ -189,13 +245,24 @@ client_receive_message :: proc(
 			}
 		}
 		available := buffer.data[int(buffer.write_position):]
-		read, read_err := net.recv_tcp(client.socket, available)
-		if read_err != .None {
-			close_client(client)
-			return {}, ValhallaClientError{
-				code = .ReceiveFailed,
-				network_error = read_err,
+		read: int
+		if client.tls.handle != nil {
+			tls_read, tls_err := Security.tls_client_read(&client.tls, available)
+			if tls_err != .None {
+				close_client(client)
+				return {}, ValhallaClientError{code = .TLSFailure, tls_error = tls_err}
 			}
+			read = tls_read
+		} else {
+			net_read, read_err := net.recv_tcp(client.socket, available)
+			if read_err != .None {
+				close_client(client)
+				return {}, ValhallaClientError{
+					code = .ReceiveFailed,
+					network_error = read_err,
+				}
+			}
+			read = net_read
 		}
 		if read == 0 {
 			close_client(client)
@@ -232,6 +299,7 @@ close_client :: proc(client: ^ValhallaClient) {
 	if !client.connected {
 		return
 	}
+	Security.destroy_tls_client_session(&client.tls)
 	net.close(client.socket)
 	client.socket = {}
 	client.connected = false
@@ -331,12 +399,22 @@ decode_client_frame :: proc(
 client_write_all :: proc(client: ^ValhallaClient, buffer: []u8) -> ValhallaClientError {
 	offset := 0
 	for offset < len(buffer) {
-		written, write_err := net.send_tcp(client.socket, buffer[offset:])
-		if write_err != .None {
-			return ValhallaClientError{
-				code = .SendFailed,
-				network_error = write_err,
+		written: int
+		if client.tls.handle != nil {
+			tls_written, tls_err := Security.tls_client_write(&client.tls, buffer[offset:])
+			if tls_err != .None {
+				return ValhallaClientError{code = .TLSFailure, tls_error = tls_err}
 			}
+			written = tls_written
+		} else {
+			net_written, write_err := net.send_tcp(client.socket, buffer[offset:])
+			if write_err != .None {
+				return ValhallaClientError{
+					code = .SendFailed,
+					network_error = write_err,
+				}
+			}
+			written = net_written
 		}
 		if written <= 0 || written > len(buffer) - offset {
 			return ValhallaClientError{code = .SendFailed}

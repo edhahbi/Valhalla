@@ -5,13 +5,12 @@ import "../Parser"
 import "../Protocol"
 import "../Serializer"
 import "../Handler"
-import "../Transfer"
 
 DispatchingContext :: struct {
     parser: ^Parser.ValhallaParser,
     response_buffer: ^Memory.Buffer,
     root_directory: string,
-    transfer: ^Transfer.State,
+    transfer: ^Handler.State,
     should_respond: bool,
     message: Protocol.ValhallaMessageContext,
 }
@@ -63,17 +62,17 @@ dispatch_request :: proc(ctx: ^DispatchingContext) -> Maybe(Protocol.ValhallaErr
     case .RENAME_REQUEST:
         return Handler.handle_rename_request(&ctx.message, ctx.root_directory)
     case .DOWNLOAD_REQUEST:
-        return Transfer.handle_download_request(&ctx.message, ctx.root_directory, ctx.transfer)
+        return Handler.handle_download_request(&ctx.message, ctx.root_directory, ctx.transfer)
     case .UPLOAD_REQUEST:
-        return Transfer.handle_upload_request(&ctx.message, ctx.root_directory, ctx.transfer)
+        return Handler.handle_upload_request(&ctx.message, ctx.root_directory, ctx.transfer)
     case .UPLOAD_DATA:
-        err := Transfer.handle_upload_data(&ctx.message, ctx.transfer)
+        err := Handler.handle_upload_data(&ctx.message, ctx.transfer)
         if err == nil {
             ctx.should_respond = false
         }
         return err
     case .UPLOAD_COMPLETE:
-        return Transfer.handle_upload_complete(&ctx.message, ctx.root_directory, ctx.transfer)
+        return Handler.handle_upload_complete(&ctx.message, ctx.root_directory, ctx.transfer)
     case .ERROR, .PONG:
         return Protocol.ValhallaErrorType.INVALID_REQUEST
     case:

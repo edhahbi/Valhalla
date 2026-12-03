@@ -2,6 +2,7 @@ package Tests
 
 import "../Core/Network"
 import "../Core/Protocol"
+import "../Core/Security"
 
 import "core:encoding/json"
 import "core:fmt"
@@ -26,6 +27,267 @@ Client_Transfer_Test_Server :: struct {
 	received: [9]u8,
 	received_length: int,
 	chunk_count: int,
+}
+
+TLS_Client_Test_Server :: struct {
+	listener: net.TCP_Socket,
+	tls_context: Security.TLS_Server_Context,
+	request_type: Protocol.ValhallaMessageType,
+	request_id: u64,
+	handshake_completed: bool,
+	failed: bool,
+}
+
+tls_test_flush_server_output :: proc(
+	socket: net.TCP_Socket,
+	session: ^Security.TLS_Session,
+) -> bool {
+	ciphertext: [16 * 1024]u8
+	for Security.tls_pending_ciphertext(session) > 0 {
+		length := Security.tls_drain_ciphertext(session, ciphertext[:])
+		if length <= 0 || !send_test_socket_all(socket, ciphertext[:length]) {
+			return false
+		}
+	}
+	return true
+}
+
+tls_test_server_thread :: proc(thread: ^thread.Thread) {
+	server := cast(^TLS_Client_Test_Server)thread.user_args[0]
+	socket, _, accept_err := net.accept_tcp(server.listener)
+	if accept_err != .None {
+		server.failed = true
+		return
+	}
+	defer net.close(socket)
+
+	session, session_err := Security.create_tls_server_session(&server.tls_context)
+	if session_err != .None {
+		server.failed = true
+		return
+	}
+	defer Security.destroy_tls_session(&session)
+
+	ciphertext: [16 * 1024]u8
+	plaintext: [4096]u8
+	received: [4096]u8
+	received_length := 0
+	request_complete := false
+	for _ in 0..<16 {
+		length, receive_err := net.recv_tcp(socket, ciphertext[:])
+		if receive_err != .None || length <= 0 ||
+		   !Security.tls_feed_ciphertext(&session, ciphertext[:length]) {
+			server.failed = true
+			return
+		}
+
+		if !session.handshaked {
+			step := Security.tls_handshake(&session)
+			if !tls_test_flush_server_output(socket, &session) {
+				server.failed = true
+				return
+			}
+			if step != .Complete && step != .Need_Input {
+				server.failed = true
+				return
+			}
+			server.handshake_completed = session.handshaked
+			if !session.handshaked {
+				continue
+			}
+		}
+
+		for {
+			read, step := Security.tls_read_plaintext(&session, plaintext[:])
+			if read > 0 {
+				if read > len(received) - received_length {
+					server.failed = true
+					return
+				}
+				copy(received[received_length:received_length + read], plaintext[:read])
+				received_length += read
+				if received_length >= Protocol.VALHALLA_HEADER_SIZE {
+					header, status, header_err := Protocol.decode_header(received[:received_length])
+					if status != .Complete || header_err != .None {
+						server.failed = true
+						return
+					}
+					frame_length := Protocol.VALHALLA_HEADER_SIZE +
+						int(header.metadata_length) + int(header.payload_length)
+					if received_length >= frame_length {
+						server.request_type = header.type
+						server.request_id = header.request_id
+						metadata_start := Protocol.VALHALLA_HEADER_SIZE
+						metadata_end := metadata_start + int(header.metadata_length)
+						request_complete = Protocol.validate_metadata(
+							header.type,
+							received[metadata_start:metadata_end],
+							header.payload_length,
+						)
+						break
+					}
+				}
+				continue
+			}
+			if step != .Need_Input {
+				server.failed = true
+				return
+			}
+			break
+		}
+		if request_complete {
+			break
+		}
+	}
+	if !request_complete || server.request_type != .PING {
+		server.failed = true
+		return
+	}
+
+	response: [Protocol.VALHALLA_HEADER_SIZE + 2]u8
+	header := Protocol.ValhallaHeader{
+		magic = Protocol.MAGIC,
+		version = Protocol.VERSION,
+		type = .PONG,
+		request_id = server.request_id,
+		metadata_length = 2,
+	}
+	if !Protocol.encode_header(header, response[:Protocol.VALHALLA_HEADER_SIZE]) {
+		server.failed = true
+		return
+	}
+	response[Protocol.VALHALLA_HEADER_SIZE] = '{'
+	response[Protocol.VALHALLA_HEADER_SIZE + 1] = '}'
+	offset := 0
+	for offset < len(response) {
+		written, step := Security.tls_write_plaintext(&session, response[offset:])
+		if written <= 0 || step != .Progress {
+			server.failed = true
+			return
+		}
+		offset += written
+	}
+	if !tls_test_flush_server_output(socket, &session) {
+		server.failed = true
+	}
+}
+
+@(test)
+test_tls_client_verifies_certificate_and_exchanges_protocol_frame :: proc(t: ^testing.T) {
+	listener, listen_err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	testing.expect(t, listen_err == nil)
+	if listen_err != nil {
+		return
+	}
+	defer net.close(listener)
+
+	endpoint, endpoint_err := net.bound_endpoint(listener)
+	testing.expect(t, endpoint_err == nil)
+	if endpoint_err != nil {
+		return
+	}
+
+	tls_context, tls_context_err := Security.create_tls_server_context(
+		Security.TLS_Server_Config{
+			certificate_path = "Tests/testdata/tls-cert.pem",
+			private_key_path = "Tests/testdata/tls-key.pem",
+		},
+	)
+	testing.expect_value(t, tls_context_err, Security.TLS_Error.None)
+	if tls_context_err != .None {
+		return
+	}
+	defer Security.destroy_tls_server_context(&tls_context)
+
+	server := TLS_Client_Test_Server{
+		listener = listener,
+		tls_context = tls_context,
+	}
+	server_thread := thread.create(tls_test_server_thread)
+	server_thread.user_args[0] = rawptr(&server)
+	thread.start(server_thread)
+
+	client, connect_err := Network.create_tls_client(
+		endpoint,
+		"localhost",
+		"Tests/testdata/tls-cert.pem",
+	)
+	testing.expect(t, !Network.client_error_occurred(connect_err))
+	if !Network.client_error_occurred(connect_err) {
+		metadata := `{}`
+		request_id, response, request_err := Network.client_request(
+			&client,
+			.PING,
+			transmute([]u8)metadata,
+		)
+		testing.expect(t, !Network.client_error_occurred(request_err))
+		if !Network.client_error_occurred(request_err) {
+			testing.expect_value(t, response.header.type, Protocol.ValhallaMessageType.PONG)
+			testing.expect_value(t, response.header.request_id, request_id)
+			Network.destroy_client_message(&client, &response)
+		}
+		Network.destroy_client(&client)
+	}
+
+	thread.join(server_thread)
+	thread.destroy(server_thread)
+	testing.expect(t, !server.failed)
+	testing.expect_value(t, server.request_type, Protocol.ValhallaMessageType.PING)
+}
+
+@(test)
+test_tls_client_rejects_certificate_hostname_mismatch :: proc(t: ^testing.T) {
+	listener, listen_err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	testing.expect(t, listen_err == nil)
+	if listen_err != nil {
+		return
+	}
+	defer net.close(listener)
+
+	endpoint, endpoint_err := net.bound_endpoint(listener)
+	testing.expect(t, endpoint_err == nil)
+	if endpoint_err != nil {
+		return
+	}
+
+	tls_context, tls_context_err := Security.create_tls_server_context(
+		Security.TLS_Server_Config{
+			certificate_path = "Tests/testdata/tls-cert.pem",
+			private_key_path = "Tests/testdata/tls-key.pem",
+		},
+	)
+	testing.expect_value(t, tls_context_err, Security.TLS_Error.None)
+	if tls_context_err != .None {
+		return
+	}
+	defer Security.destroy_tls_server_context(&tls_context)
+
+	server := TLS_Client_Test_Server{
+		listener = listener,
+		tls_context = tls_context,
+	}
+	server_thread := thread.create(tls_test_server_thread)
+	server_thread.user_args[0] = rawptr(&server)
+	thread.start(server_thread)
+
+	client, connect_err := Network.create_tls_client(
+		endpoint,
+		"wrong-hostname.invalid",
+		"Tests/testdata/tls-cert.pem",
+	)
+	testing.expect(t, Network.client_error_occurred(connect_err))
+	testing.expect_value(
+		t,
+		connect_err.tls_error,
+		Security.TLS_Error.Certificate_Verification_Failure,
+	)
+	if !Network.client_error_occurred(connect_err) {
+		Network.destroy_client(&client)
+	}
+
+	thread.join(server_thread)
+	thread.destroy(server_thread)
+	testing.expect(t, !server.handshake_completed)
 }
 
 Client_Test_Transfer_Data_Metadata :: struct {

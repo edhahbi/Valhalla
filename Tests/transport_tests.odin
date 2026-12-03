@@ -2,6 +2,7 @@ package Tests
 
 import "../Core/Memory"
 import "../Core/Network"
+import "../Core/Security"
 
 import "core:net"
 import "core:nbio"
@@ -79,7 +80,15 @@ test_server_binds_the_requested_ephemeral_port :: proc(t: ^testing.T) {
 	if root_err != nil {
 		return
 	}
-	server, err := Network.create_server(nbio.IP4_Loopback, requested_endpoint.port, root_directory)
+	server, err := Network.create_server(
+		nbio.IP4_Loopback,
+		requested_endpoint.port,
+		root_directory,
+		Security.TLS_Server_Config{
+			certificate_path = "Tests/testdata/tls-cert.pem",
+			private_key_path = "Tests/testdata/tls-key.pem",
+		},
+	)
 	delete(root_directory, context.allocator)
 	testing.expect(t, !Network.server_error_occurred(err))
 	if Network.server_error_occurred(err) {

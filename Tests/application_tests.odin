@@ -4,7 +4,6 @@ import "../Core/Filesystem"
 import "../Core/Handler"
 import "../Core/Protocol"
 import "../Core/Memory"
-import "../Core/Transfer"
 
 import "core:encoding/json"
 import "core:fmt"
@@ -363,7 +362,7 @@ test_download_streams_bounded_chunks_then_completes :: proc(t: ^testing.T) {
 
 	file_path := join_test_path(t, root, "download.bin")
 	defer delete(file_path, context.allocator)
-	payload := make([]u8, Transfer.CHUNK_SIZE + 17, context.allocator)
+	payload := make([]u8, Handler.CHUNK_SIZE + 17, context.allocator)
 	defer delete(payload)
 	for &byte, index in payload {
 		byte = u8(index % 251)
@@ -374,8 +373,8 @@ test_download_streams_bounded_chunks_then_completes :: proc(t: ^testing.T) {
 	ctx.req.header.request_id = 91
 	request_metadata := `{"path":"download.bin"}`
 	ctx.req.metadata = transmute([]u8)request_metadata
-	transfer_state: Transfer.State
-	err := Transfer.handle_download_request(&ctx, root, &transfer_state)
+	transfer_state: Handler.State
+	err := Handler.handle_download_request(&ctx, root, &transfer_state)
 	defer delete(ctx.resp.metadata, context.allocator)
 	testing.expect(t, err == nil)
 	testing.expect_value(t, ctx.resp.header.type, Protocol.ValhallaMessageType.DOWNLOAD_ACCEPTED)
@@ -385,7 +384,7 @@ test_download_streams_bounded_chunks_then_completes :: proc(t: ^testing.T) {
 	chunk_count := 0
 	expected_offset := 0
 	for _ in 0..<3 {
-		testing.expect(t, Transfer.prepare_next_download_response(&transfer_state, &response_buffer))
+		testing.expect(t, Handler.prepare_next_download_response(&transfer_state, &response_buffer))
 		header, status, header_err := Protocol.decode_header(Memory.buffer_available(&response_buffer))
 		testing.expect_value(t, status, Protocol.ValhallaHeaderDecodeStatus.Complete)
 		testing.expect_value(t, header_err, Protocol.ValhallaHeaderError.None)
@@ -393,7 +392,7 @@ test_download_streams_bounded_chunks_then_completes :: proc(t: ^testing.T) {
 		#partial switch header.type {
 		case .DOWNLOAD_DATA:
 			testing.expect(t, header.payload_length > 0)
-			testing.expect(t, header.payload_length <= Transfer.CHUNK_SIZE)
+			testing.expect(t, header.payload_length <= Handler.CHUNK_SIZE)
 			payload_start := Protocol.VALHALLA_HEADER_SIZE + int(header.metadata_length)
 			for index in 0..<int(header.payload_length) {
 				testing.expect_value(
@@ -412,7 +411,7 @@ test_download_streams_bounded_chunks_then_completes :: proc(t: ^testing.T) {
 		Memory.buffer_reset(&response_buffer)
 	}
 	testing.expect_value(t, transfer_state.last_message_type, Protocol.ValhallaMessageType.DOWNLOAD_COMPLETE)
-	Transfer.cleanup(&transfer_state, false)
+	Handler.cleanup(&transfer_state, false)
 }
 
 @(test)
@@ -424,18 +423,18 @@ test_upload_publishes_only_after_all_sequential_chunks :: proc(t: ^testing.T) {
 	defer os.remove_all(root)
 	defer delete(root, context.allocator)
 
-	payload := make([]u8, Transfer.CHUNK_SIZE + 5, context.allocator)
+	payload := make([]u8, Handler.CHUNK_SIZE + 5, context.allocator)
 	defer delete(payload)
 	for &byte, index in payload {
 		byte = u8(index % 239)
 	}
-	transfer_state: Transfer.State
+	transfer_state: Handler.State
 
 	upload_ctx: Protocol.ValhallaMessageContext
 	upload_ctx.req.header.request_id = 92
 	upload_metadata := `{"path":"uploaded.bin","size":3505,"overwrite":false}`
 	upload_ctx.req.metadata = transmute([]u8)upload_metadata
-	upload_err := Transfer.handle_upload_request(&upload_ctx, root, &transfer_state)
+	upload_err := Handler.handle_upload_request(&upload_ctx, root, &transfer_state)
 	defer delete(upload_ctx.resp.metadata, context.allocator)
 	testing.expect(t, upload_err == nil)
 	if upload_err != nil {
@@ -447,7 +446,7 @@ test_upload_publishes_only_after_all_sequential_chunks :: proc(t: ^testing.T) {
 
 	offset := 0
 	for offset < len(payload) {
-		chunk_length := min(Transfer.CHUNK_SIZE, len(payload) - offset)
+		chunk_length := min(Handler.CHUNK_SIZE, len(payload) - offset)
 		data_ctx: Protocol.ValhallaMessageContext
 		data_metadata := fmt.tprintf(
 			`{{"transfer_id":"%s","offset":%d,"length":%d}}`,
@@ -457,7 +456,7 @@ test_upload_publishes_only_after_all_sequential_chunks :: proc(t: ^testing.T) {
 		)
 		data_ctx.req.metadata = transmute([]u8)data_metadata
 		data_ctx.req.payload = payload[offset:offset + chunk_length]
-		data_err := Transfer.handle_upload_data(&data_ctx, &transfer_state)
+		data_err := Handler.handle_upload_data(&data_ctx, &transfer_state)
 		testing.expect(t, data_err == nil)
 		offset += chunk_length
 	}
@@ -469,12 +468,12 @@ test_upload_publishes_only_after_all_sequential_chunks :: proc(t: ^testing.T) {
 		len(payload),
 	)
 	complete_ctx.req.metadata = transmute([]u8)complete_metadata
-	complete_err := Transfer.handle_upload_complete(&complete_ctx, root, &transfer_state)
+	complete_err := Handler.handle_upload_complete(&complete_ctx, root, &transfer_state)
 	defer delete(complete_ctx.resp.metadata, context.allocator)
 	testing.expect(t, complete_err == nil)
 	testing.expect_value(t, complete_ctx.resp.header.type, Protocol.ValhallaMessageType.UPLOAD_RESULT)
 	testing.expect(t, Protocol.validate_metadata(.UPLOAD_RESULT, complete_ctx.resp.metadata, 0))
-	testing.expect_value(t, transfer_state.kind, Transfer.Kind.None)
+	testing.expect_value(t, transfer_state.kind, Handler.Kind.None)
 
 	uploaded_path := join_test_path(t, root, "uploaded.bin")
 	defer delete(uploaded_path, context.allocator)
@@ -498,18 +497,18 @@ test_upload_disconnect_cleanup_removes_temporary_file :: proc(t: ^testing.T) {
 	defer os.remove_all(root)
 	defer delete(root, context.allocator)
 
-	transfer_state: Transfer.State
+	transfer_state: Handler.State
 	ctx: Protocol.ValhallaMessageContext
 	metadata := `{"path":"abandoned.bin","size":12,"overwrite":false}`
 	ctx.req.metadata = transmute([]u8)metadata
-	err := Transfer.handle_upload_request(&ctx, root, &transfer_state)
+	err := Handler.handle_upload_request(&ctx, root, &transfer_state)
 	defer delete(ctx.resp.metadata, context.allocator)
 	testing.expect(t, err == nil)
 	temporary_path, clone_err := strings.clone(transfer_state.temporary_path, context.allocator)
 	testing.expect(t, clone_err == nil)
 
-	Transfer.cleanup(&transfer_state, true)
-	testing.expect_value(t, transfer_state.kind, Transfer.Kind.None)
+	Handler.cleanup(&transfer_state, true)
+	testing.expect_value(t, transfer_state.kind, Handler.Kind.None)
 	_, stat_err := os.stat_do_not_follow_links(temporary_path, context.allocator)
 	testing.expect(t, stat_err != nil)
 	delete(temporary_path, context.allocator)
